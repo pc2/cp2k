@@ -55,7 +55,8 @@ MODULE hfx_types
    USE input_constants,                 ONLY: &
         do_hfx_auto_shells, do_potential_coulomb, do_potential_gaussian, do_potential_id, &
         do_potential_long, do_potential_mix_cl, do_potential_mix_cl_trunc, do_potential_mix_lg, &
-        do_potential_short, do_potential_truncated, hfx_ri_do_2c_diag, hfx_ri_do_2c_iter
+        do_potential_short, do_potential_truncated, hfx_library_is_libheric, hfx_ri_do_2c_diag, &
+        hfx_ri_do_2c_iter
    USE input_cp2k_hfx,                  ONLY: ri_mo,&
                                               ri_pmat
    USE input_section_types,             ONLY: section_vals_get,&
@@ -104,6 +105,7 @@ MODULE hfx_types
              hfx_memory_type, hfx_load_balance_type, hfx_general_type, &
              hfx_container_type, hfx_cache_type, hfx_real_cache_type, &
              hfx_basis_type, parse_memory_section, &
+             hfx_libheric_basis_type, &
              hfx_init_container, &
              hfx_basis_info_type, hfx_screen_coeff_type, &
              hfx_reset_memory_usage_counter, pair_list_type, pair_list_element_type, &
@@ -273,6 +275,26 @@ MODULE hfx_types
       REAL(dp), DIMENSION(:, :), POINTER        :: pgf_radius => NULL()
       REAL(dp)                                 :: kind_radius = 0.0_dp
    END TYPE hfx_basis_type
+
+! **************************************************************************************************
+   TYPE hfx_libheric_basis_type
+      INTEGER, DIMENSION(:), ALLOCATABLE        :: npgf
+      INTEGER                                   :: nset = 0
+      INTEGER                                   :: nshellsets = 0
+      !! Index back into hfx_basis_type
+      INTEGER, DIMENSION(:), ALLOCATABLE        :: global_set
+      INTEGER, DIMENSION(:, :), ALLOCATABLE     :: global_shl
+      REAL(dp), DIMENSION(:, :), ALLOCATABLE    :: zet
+      REAL(dp), DIMENSION(:, :, :), ALLOCATABLE :: gcc
+      REAL(dp), DIMENSION(:, :), ALLOCATABLE    :: sphi
+      INTEGER, DIMENSION(:), ALLOCATABLE        :: nsgf
+      INTEGER, DIMENSION(:, :), ALLOCATABLE     :: first_sgf
+      INTEGER                                   :: nsgf_total = 0
+      INTEGER, DIMENSION(:), ALLOCATABLE        :: nshell
+      REAL(dp), DIMENSION(:), ALLOCATABLE       :: set_radius
+      REAL(dp), DIMENSION(:, :), ALLOCATABLE    :: pgf_radius
+      REAL(dp)                                  :: kind_radius = 0.0_dp
+   END TYPE hfx_libheric_basis_type
 
 ! **************************************************************************************************
    TYPE hfx_basis_info_type
@@ -632,6 +654,8 @@ CONTAINS
             actual_x_data%general_parameter%treat_lsd_in_core = logic_val
 
             CALL section_vals_val_get(hfx_section, "HFX_LIBRARY", i_val=int_val, i_rep_section=irep)
+            !TODO: implement the libheric code path
+            IF (int_val == hfx_library_is_libheric) CPABORT("HFX_LIBRARY libheric is not yet implemented")
             actual_x_data%general_parameter%hfx_library = int_val
 
             hfx_ri_section => section_vals_get_subs_vals(hfx_section, "RI")
