@@ -49,6 +49,7 @@ MODULE hfx_energy_potential
                                       hfx_get_single_cache_element, &
                                       hfx_reset_cache_and_container
    USE hfx_contract_block, ONLY: contract_block
+   USE hfx_libheric_wrapper, ONLY: hfx_libheric_initialize
    USE hfx_load_balance_methods, ONLY: collect_load_balance_info, &
                                        hfx_load_balance, &
                                        hfx_update_load_balance
@@ -60,10 +61,12 @@ MODULE hfx_energy_potential
    USE hfx_types, ONLY: &
       alloc_containers, dealloc_containers, hfx_basis_info_type, hfx_basis_type, hfx_cache_type, &
       hfx_cell_type, hfx_container_type, hfx_create_neighbor_cells, hfx_distribution, &
-      hfx_general_type, hfx_init_container, hfx_load_balance_type, hfx_memory_type, hfx_p_kind, &
-      hfx_pgf_list, hfx_potential_type, hfx_reset_memory_usage_counter, &
-      hfx_screen_coeff_type, hfx_screening_type, hfx_task_list_type, hfx_type, &
-      log_zero, pair_list_type, pair_set_list_type
+      hfx_general_type, hfx_init_container, hfx_libheric_basis_type, hfx_libheric_cell_type, &
+      hfx_libheric_create_basis_types, hfx_libheric_free_basis_types, &
+      hfx_libheric_sorted_cells_from_hfx_cells, &
+      hfx_load_balance_type, hfx_memory_type, hfx_p_kind, hfx_pgf_list, hfx_potential_type, &
+      hfx_reset_memory_usage_counter, hfx_screen_coeff_type, hfx_screening_type, &
+      hfx_task_list_type, hfx_type, log_zero, pair_list_type, pair_set_list_type
 
    USE input_constants, ONLY: do_potential_mix_cl_trunc, &
                               do_potential_truncated, &
@@ -105,7 +108,7 @@ MODULE hfx_energy_potential
    IMPLICIT NONE
    PRIVATE
 
-   PUBLIC :: integrate_four_center
+   PUBLIC :: hfx_libheric_integrate_four_center, integrate_four_center
 
    CHARACTER(len=*), PARAMETER, PRIVATE :: moduleN = 'hfx_energy_potential'
 
@@ -2905,6 +2908,137 @@ CONTAINS
       END DO
 
    END SUBROUTINE print_integrals
+
+! **************************************************************************************************
+!> \brief computes four center integrals for a full basis set and updates the
+!>        Kohn-Sham matrix and energy. Uses all 8 eri symmetries. Based on original
+!>        implementation by Manuel Guidon
+!> \param qs_env ...
+!> \param x_data - data related HFX
+!> \param ks_matrix - kohn-sham matrix in ao basis
+!> \param ehfx - energy calculated with the updated HFX matrix
+!> \param rho_ao - density matrix in ao basis
+!> \param hfx_section - input_section HFX
+!> \param para_env - MPI environment
+!> \param geometry_did_change flag that indicates we have to recalc integrals
+!> \param irep Index for the HFX replica
+!> \param distribute_fock_matrix Flag that indicates whether to communicate the
+!>        new fock matrix or not
+!> \param ispin ...
+!> \param nspins ...
+!> \par History
+!>      09.2026 created [Johannes Menzel]
+!> \author Johannes Menzel
+! **************************************************************************************************
+   SUBROUTINE hfx_libheric_integrate_four_center(qs_env, x_data, ks_matrix, ehfx, rho_ao, &
+                                                 hfx_section, para_env, geometry_did_change, irep, &
+                                                 distribute_fock_matrix, ispin, nspins)
+
+      TYPE(qs_environment_type), POINTER                 :: qs_env
+      TYPE(hfx_type), DIMENSION(:, :), POINTER           :: x_data
+      TYPE(dbcsr_p_type), DIMENSION(:, :), POINTER       :: ks_matrix
+      REAL(KIND=dp), INTENT(OUT)                         :: ehfx
+      TYPE(dbcsr_p_type), DIMENSION(:, :), POINTER       :: rho_ao
+      TYPE(section_vals_type), POINTER                   :: hfx_section
+      TYPE(mp_para_env_type), POINTER                    :: para_env
+      LOGICAL                                            :: geometry_did_change
+      INTEGER                                            :: irep
+      LOGICAL, INTENT(IN)                                :: distribute_fock_matrix
+      INTEGER, INTENT(IN)                                :: ispin
+      INTEGER, INTENT(IN), OPTIONAL                      :: nspins
+
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'hfx_libheric_integrate_four_center'
+
+      INTEGER                                            :: handle, ikind, iw, l_max
+      INTEGER(int_8)                                     :: curr_memory
+      LOGICAL                                            :: do_periodic
+      LOGICAL                                            :: is_anti_symmetric, my_geo_change
+      TYPE(cell_type), POINTER                           :: cell
+      TYPE(cp_logger_type), POINTER                      :: logger
+      TYPE(dft_control_type), POINTER                    :: dft_control
+      TYPE(hfx_basis_type), DIMENSION(:), POINTER        :: basis_parameter
+      TYPE(hfx_libheric_basis_type), DIMENSION(:, :), &
+         ALLOCATABLE                                     :: basis_parameter_l
+      TYPE(hfx_libheric_cell_type), DIMENSION(:), &
+         ALLOCATABLE                                     :: sorted_cells
+
+      CALL timeset(routineN, handle)
+
+      ehfx = 0.0_dp
+
+      ! This is not very clean, but effective. ispin can only be 2 if we do the beta spin part in core
+      my_geo_change = geometry_did_change
+      IF (ispin == 2) my_geo_change = .FALSE.
+
+      logger => cp_get_default_logger()
+
+      is_anti_symmetric = dbcsr_get_matrix_type(rho_ao(1, 1)%matrix) == dbcsr_type_antisymmetric
+
+      IF (my_geo_change) THEN
+         CALL m_memory(curr_memory)
+         CALL para_env%max(curr_memory)
+         iw = cp_print_key_unit_nr(logger, hfx_section, "HF_INFO", &
+                                   extension=".scfLog")
+         IF (iw > 0) THEN
+            WRITE (UNIT=iw, FMT="(/,(T3,A,T60,I21))") &
+               "HFX_MEM_INFO| Est. max. program size before HFX [MiB]:", curr_memory/(1024*1024)
+            CALL m_flush(iw)
+         END IF
+         CALL cp_print_key_finished_output(iw, logger, hfx_section, &
+                                           "HF_INFO")
+      END IF
+
+      basis_parameter => x_data(irep, 1)%basis_parameter
+      l_max = MAXVAL([(MAXVAL(basis_parameter(ikind)%lmax), ikind=1, SIZE(basis_parameter))])
+      CALL r12_fundamentals_init(4*l_max, x_data(irep, 1)%potential_parameter, para_env)
+
+      ! TODO move to a one-time init: this is process-global, and release() has no owner yet
+      IF (.NOT. hfx_libheric_initialize(para_env%mepos)) CPABORT("Failed to initialize libheric")
+
+      CALL get_qs_env(qs_env=qs_env, cell=cell, dft_control=dft_control)
+      do_periodic = x_data(irep, 1)%periodic_parameter%do_periodic
+      IF (do_periodic) THEN
+         !! Rebuild neighbor lists in case the cell has changed (i.e. NPT MD)
+         BLOCK
+            TYPE(hfx_type), POINTER :: x_data_irep
+            x_data_irep => x_data(irep, 1)
+            x_data_irep%periodic_parameter%number_of_shells = x_data_irep%periodic_parameter%mode
+            CALL hfx_create_neighbor_cells(x_data_irep, &
+                                           x_data_irep%periodic_parameter%number_of_shells_from_input, &
+                                           cell, i_thread=1)
+         END BLOCK
+      END IF
+      CALL hfx_libheric_sorted_cells_from_hfx_cells(sorted_cells, x_data(irep, 1)%neighbor_cells, cell)
+
+      CALL hfx_libheric_create_basis_types(basis_parameter, basis_parameter_l, l_max, &
+                                           dft_control%qs_control%eps_pgf_orb)
+
+      CALL m_memory(curr_memory)
+
+      IF (my_geo_change) THEN
+         CALL para_env%max(curr_memory)
+         iw = cp_print_key_unit_nr(logger, hfx_section, "HF_INFO", &
+                                   extension=".scfLog")
+         IF (iw > 0) THEN
+            WRITE (UNIT=iw, FMT="((T3,A,T60,I21),/)") &
+               "HFX_MEM_INFO| Est. max. program size after HFX  [MiB]:", curr_memory/(1024*1024)
+            CALL m_flush(iw)
+         END IF
+         CALL cp_print_key_finished_output(iw, logger, hfx_section, &
+                                           "HF_INFO")
+      END IF
+
+      CALL hfx_libheric_free_basis_types(basis_parameter_l)
+
+      CALL timestop(handle)
+
+      CPABORT("HFX_LIBRARY libheric is not yet implemented")
+      MARK_USED(ks_matrix)
+      MARK_USED(distribute_fock_matrix)
+      MARK_USED(nspins)
+      MARK_USED(is_anti_symmetric)
+
+   END SUBROUTINE hfx_libheric_integrate_four_center
 
    #:include "hfx_get_pmax_val.fypp"
 
