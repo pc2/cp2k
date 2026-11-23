@@ -54,7 +54,11 @@ MODULE hfx_energy_potential
                                        hfx_load_balance, &
                                        hfx_update_load_balance
    USE hfx_pair_list_methods, ONLY: build_atomic_pair_list, &
-                                    build_pair_list
+                                    build_pair_list, &
+                                    hfx_libheric_atom_pair_list_type, &
+                                    hfx_libheric_atom_pair_type, &
+                                    hfx_libheric_build_atom_pair_lists, &
+                                    hfx_libheric_free_atom_pair_lists
    USE hfx_screening_methods, ONLY: calc_pair_dist_radii, &
                                     calc_screening_functions, &
                                     update_pmax_mat
@@ -2943,7 +2947,7 @@ CONTAINS
                                                  distribute_fock_matrix, ispin, nspins)
 
       TYPE(qs_environment_type), POINTER                 :: qs_env
-      TYPE(hfx_type), DIMENSION(:, :), POINTER           :: x_data
+      TYPE(hfx_type), POINTER, INTENT(IN)                :: x_data
       TYPE(dbcsr_p_type), DIMENSION(:, :), POINTER       :: ks_matrix
       REAL(KIND=dp), INTENT(OUT)                         :: ehfx
       TYPE(dbcsr_p_type), DIMENSION(:, :), POINTER       :: rho_ao
@@ -2957,18 +2961,26 @@ CONTAINS
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'hfx_libheric_integrate_four_center'
 
-      INTEGER                                            :: handle, ikind, iw, l_max
+      INTEGER                                            :: handle, ikind, iw, l_max, max_npgf, &
+                                                            max_nsgf_total, max_nsgf_total_l, max_set, &
+                                                            max_set_global, max_shl, natom, nkind
       INTEGER(int_8)                                     :: curr_memory
-      LOGICAL                                            :: do_periodic
+      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: kind_of, max_set_l
+      LOGICAL                                            :: do_periodic, do_p_screening
       LOGICAL                                            :: is_anti_symmetric, my_geo_change
+      REAL(dp)                                           :: eps_schwarz, log10_eps_schwarz
+      TYPE(atomic_kind_type), DIMENSION(:), POINTER      :: atomic_kind_set
       TYPE(cell_type), POINTER                           :: cell
       TYPE(cp_logger_type), POINTER                      :: logger
       TYPE(dft_control_type), POINTER                    :: dft_control
       TYPE(hfx_basis_type), DIMENSION(:), POINTER        :: basis_parameter
+      TYPE(hfx_libheric_atom_pair_list_type), &
+         ALLOCATABLE, DIMENSION(:, :)                    :: atom_pairs
       TYPE(hfx_libheric_basis_type), DIMENSION(:, :), &
          ALLOCATABLE                                     :: basis_parameter_l
       TYPE(hfx_libheric_cell_type), DIMENSION(:), &
          ALLOCATABLE                                     :: sorted_cells
+      TYPE(particle_type), DIMENSION(:), POINTER         :: particle_set
 
       CALL timeset(routineN, handle)
 
@@ -2996,27 +3008,22 @@ CONTAINS
                                            "HF_INFO")
       END IF
 
-      basis_parameter => x_data(irep, 1)%basis_parameter
+      basis_parameter => x_data%basis_parameter
       l_max = MAXVAL([(MAXVAL(basis_parameter(ikind)%lmax), ikind=1, SIZE(basis_parameter))])
-      CALL r12_fundamentals_init(4*l_max, x_data(irep, 1)%potential_parameter, para_env)
+      CALL r12_fundamentals_init(4*l_max, x_data%potential_parameter, para_env)
 
       ! TODO move to a one-time init: this is process-global, and release() has no owner yet
       IF (.NOT. hfx_libheric_initialize(para_env%mepos)) CPABORT("Failed to initialize libheric")
 
       CALL get_qs_env(qs_env=qs_env, cell=cell, dft_control=dft_control)
-      do_periodic = x_data(irep, 1)%periodic_parameter%do_periodic
+      do_periodic = x_data%periodic_parameter%do_periodic
       IF (do_periodic) THEN
          !! Rebuild neighbor lists in case the cell has changed (i.e. NPT MD)
-         BLOCK
-            TYPE(hfx_type), POINTER :: x_data_irep
-            x_data_irep => x_data(irep, 1)
-            x_data_irep%periodic_parameter%number_of_shells = x_data_irep%periodic_parameter%mode
-            CALL hfx_create_neighbor_cells(x_data_irep, &
-                                           x_data_irep%periodic_parameter%number_of_shells_from_input, &
-                                           cell, i_thread=1)
-         END BLOCK
+         x_data%periodic_parameter%number_of_shells = x_data%periodic_parameter%mode
+         CALL hfx_create_neighbor_cells(x_data, x_data%periodic_parameter%number_of_shells_from_input, &
+                                        cell, i_thread=1)
       END IF
-      CALL hfx_libheric_sorted_cells_from_hfx_cells(sorted_cells, x_data(irep, 1)%neighbor_cells, cell)
+      CALL hfx_libheric_sorted_cells_from_hfx_cells(sorted_cells, x_data%neighbor_cells, cell)
 
       CALL hfx_libheric_create_basis_types(basis_parameter, basis_parameter_l, l_max, &
                                            dft_control%qs_control%eps_pgf_orb)
@@ -3024,6 +3031,87 @@ CONTAINS
       ! DELETE-BEFORE-PULL-REQUEST (basis-verify): test-only lossless-repacking check; the subroutine it
       ! calls carries the same marker and must go with it.
       CALL hfx_libheric_verify_basis_tables(basis_parameter, basis_parameter_l, l_max, irep, ispin)
+
+      CALL get_qs_env(qs_env=qs_env, particle_set=particle_set, atomic_kind_set=atomic_kind_set)
+      CALL get_atomic_kind_set(atomic_kind_set=atomic_kind_set, kind_of=kind_of)
+      natom = SIZE(particle_set, 1)
+      nkind = SIZE(basis_parameter)
+
+      calc_size_bounds: BLOCK
+         INTEGER                        :: l, ikind
+         max_nsgf_total = 0
+         max_nsgf_total_l = 0
+         max_npgf = 0
+         ALLOCATE (max_set_l(0:l_max))
+         max_set = 0
+         max_shl = 0
+         DO l = 0, l_max
+            max_set_l(l) = 0
+            DO ikind = 1, nkind
+               max_nsgf_total_l = MAX(max_nsgf_total_l, basis_parameter_l(ikind, l)%nsgf_total)
+               max_nsgf_total = MAX(max_nsgf_total, basis_parameter(ikind)%nsgf_total)
+               max_npgf = MAX(max_npgf, MAXVAL(basis_parameter_l(ikind, l)%npgf))
+               max_set_l(l) = MAX(max_set_l(l), basis_parameter_l(ikind, l)%nset)
+               max_shl = MAX(max_shl, MAXVAL(basis_parameter_l(ikind, l)%nshell))
+            END DO
+            max_set = MAX(max_set, max_set_l(l))
+         END DO
+      END BLOCK calc_size_bounds
+      max_set_global = x_data%basis_info%max_set
+
+      !! Get screening parameter
+      eps_schwarz = x_data%screening_parameter%eps_schwarz
+      IF (eps_schwarz <= 0.0_dp) THEN
+         log10_eps_schwarz = log_zero
+      ELSE
+         log10_eps_schwarz = LOG10(eps_schwarz)
+      END IF
+
+      do_p_screening = x_data%screening_parameter%do_initial_p_screening
+      ! Special treatment for MP2 with initial density screening
+      IF (do_p_screening) THEN
+         IF (ASSOCIATED(qs_env%mp2_env)) THEN
+            IF ((qs_env%mp2_env%ri_grad%free_hfx_buffer)) THEN
+               do_p_screening = ((qs_env%mp2_env%p_screen) .AND. (qs_env%mp2_env%not_last_hfx))
+            ELSE
+               do_p_screening = .FALSE.
+            END IF
+         END IF
+      END IF
+
+      BLOCK
+         INTEGER :: nthreads, i_thread
+         nthreads = 1
+         i_thread = 0
+         IF (.NOT. x_data%screen_funct_is_initialized) THEN
+         !! Initialize pgf product radius estimate functions for crude far field screening
+            CALL calc_pair_dist_radii(qs_env, basis_parameter, x_data%pair_dist_radii_pgf, &
+                                      max_set_global, max_npgf, eps_schwarz, nthreads, i_thread)
+         !! Initialize screening functions for near field estimates
+            CALL calc_screening_functions(qs_env, basis_parameter, x_data%eri4_context, x_data%potential_parameter, &
+                                          x_data%screen_funct_coeffs_set, &
+                                          x_data%screen_funct_coeffs_kind, &
+                                          x_data%screen_funct_coeffs_pgf, &
+                                          x_data%pair_dist_radii_pgf, &
+                                          max_set_global, max_npgf, nthreads, i_thread)
+            x_data%screen_funct_is_initialized = .TRUE.
+         END IF
+      END BLOCK
+
+      CALL hfx_libheric_build_atom_pair_lists(natom, nkind, l_max, atom_pairs, kind_of, particle_set, &
+                                              basis_parameter_l, do_periodic, &
+                                              x_data%screen_funct_coeffs_kind, &
+                                              x_data%screen_funct_coeffs_set, log10_eps_schwarz, cell)
+
+      ! DELETE-BEFORE-PULL-REQUEST (pairlist-verify): test-only comparison of the lists just built against
+      ! build_pair_list; the checker carries the same marker and must be deleted with it. The lists are
+      ! freed right away here because nothing consumes them until the submission loops land.
+      CALL hfx_libheric_verify_pair_lists(basis_parameter, basis_parameter_l, l_max, kind_of, &
+                                          particle_set, do_periodic, x_data%screen_funct_coeffs_set, &
+                                          x_data%screen_funct_coeffs_kind, log10_eps_schwarz, cell, &
+                                          max_set_global, atom_pairs, irep, ispin)
+
+      CALL hfx_libheric_free_atom_pair_lists(l_max, atom_pairs)
 
       CALL m_memory(curr_memory)
 
@@ -3280,6 +3368,351 @@ CONTAINS
 
    END SUBROUTINE hfx_libheric_verify_basis_tables
    ! DELETE-BEFORE-PULL-REQUEST: end of the test-only checker; its header states the full deletion set.
+
+! **************************************************************************************************
+!> \brief DELETE-BEFORE-PULL-REQUEST: pair-list equivalence check (test only, see D5).
+!> \param basis_parameter master's per-kind tables, needed by the reference build_pair_list call ...
+!> \param basis_parameter_l libheric's per-kind per-l tables, the input of the builder under test ...
+!> \param l_max highest l in basis_parameter_l ...
+!> \param kind_of the kind index of every atom ...
+!> \param particle_set the atoms, positions in atomic units ...
+!> \param do_periodic whether to wrap separations into the cell ...
+!> \param screen_coeffs_set kind/set screening bounds, indexed by kind-level set number ...
+!> \param screen_coeffs_kind kind screening bounds ...
+!> \param log10_eps_schwarz log10 of the Schwarz threshold ...
+!> \param cell the simulation cell ...
+!> \param max_set_global the largest number of sets of any kind ...
+!> \param atom_pairs the per-(la, lb) lists built by the kernel, the object under test ...
+!> \param irep the replica index, only for the report ...
+!> \param ispin the spin index, only for the report ...
+!>
+!> Builds the atom and set pair lists twice over the *whole* system -- once with the reference
+!> build_pair_list(i_start=1, i_end=natom, j_start=1, j_end=natom) with density screening disabled, and once
+!> with the per-l hfx_libheric_build_atom_pair_lists -- and checks that the per-l lists cover the reference.
+!> The two lists are related through hfx_libheric_basis_type%global_set, which maps the reduced set numbering
+!> of a (kind, l) block back to master's kind-level numbering, and that relation is **many to many**:
+!> hfx_libheric_create_basis_types emits one per-l set for every l in [lmin(iset), lmax(iset)] and a master
+!> set is grouped by exponent, so one set legitimately carries shells of several l (basis_parameter%nsf
+!> counts them per l in %nsgfl). Positions therefore cannot be computed arithmetically -- same-l sets need
+!> not be contiguous -- so the check inverts %global_set into lset_of(kind, l, iset) and compares members.
+!>  - every surviving reference set pair (iset, jset) of an atom pair must be present as the set pair
+!>    (lset_of(ikind, la, iset), lset_of(jkind, lb, jset)) in the block atom_pairs(lb, la) -- the builder
+!>    stores the (la, lb) block at atom_pairs(lb, la) -- for **every** la and lb that has an image, which is
+!>    the coverage statement, and it subsumes atom-pair coverage because a set pair can only be found in an
+!>    atom pair that is there;
+!>  - the converse: every per-l set pair must map back through %global_set to a set pair the reference
+!>    emitted for the same atom pair, and the two totals must be equal, which is what makes the per-l lists a
+!>    cover rather than a superset;
+!>  - lset_of must be one-to-one (dup_images) and its non-zero pattern must match master's own %nsgfl
+!>    (nsgfl_mismatch), which pins the per-l split to master's per-l shell counts rather than to itself;
+!>  - a reference element whose set pairs are *all* screened is legitimately absent from the per-l lists,
+!>    since the builder drops atom pairs with an empty set list; those are counted as all_screened.
+!> The reference is fed an atom-pair mask of .TRUE.: build_pair_list re-applies the very kind-level test that
+!> build_atomic_pair_list uses (same coefficients, same threshold, and pmax_blocks is 0 here), so an all-.TRUE.
+!> mask yields exactly the list a freshly built mask would, without depending on the cached one being current.
+!> Prints one HFXPAIRLIST line and up to 8 HFXPAIRFAIL lines; never aborts.
+! **************************************************************************************************
+   SUBROUTINE hfx_libheric_verify_pair_lists(basis_parameter, basis_parameter_l, l_max, kind_of, &
+                                             particle_set, do_periodic, screen_coeffs_set, &
+                                             screen_coeffs_kind, log10_eps_schwarz, cell, &
+                                             max_set_global, atom_pairs, irep, ispin)
+
+      TYPE(hfx_basis_type), DIMENSION(:), POINTER, &
+         INTENT(IN)                                       :: basis_parameter
+      TYPE(hfx_libheric_basis_type), DIMENSION(:, :), &
+         ALLOCATABLE, INTENT(IN)                          :: basis_parameter_l
+      INTEGER, INTENT(IN)                                :: l_max
+      INTEGER, DIMENSION(:), INTENT(IN)                  :: kind_of
+      TYPE(particle_type), DIMENSION(:), POINTER, &
+         INTENT(IN)                                       :: particle_set
+      LOGICAL, INTENT(IN)                                :: do_periodic
+      TYPE(hfx_screen_coeff_type), DIMENSION(:, :, :, :), &
+         POINTER, INTENT(IN)                              :: screen_coeffs_set
+      TYPE(hfx_screen_coeff_type), DIMENSION(:, :), &
+         POINTER, INTENT(IN)                              :: screen_coeffs_kind
+      REAL(KIND=dp), INTENT(IN)                          :: log10_eps_schwarz
+      TYPE(cell_type), POINTER                           :: cell
+      INTEGER, INTENT(IN)                                :: max_set_global
+      TYPE(hfx_libheric_atom_pair_list_type), DIMENSION(:, :), &
+         ALLOCATABLE, INTENT(IN)                         :: atom_pairs
+      INTEGER, INTENT(IN)                                :: irep
+      INTEGER, INTENT(IN)                                :: ispin
+
+      INTEGER :: i_match, i_element, iatom, ikind, il, iset, iset_l, jatom, jkind, jset, jset_l, k_set, &
+                 la, lb, n_absent, n_all, n_all_screened, n_detail, n_dup_images, &
+                 n_found, n_l_sets, n_missing, n_nsgfl, n_ref_atoms, n_ref_sets, n_unexpected, &
+                 natom, nkind
+      INTEGER(int_8) :: ilo, ihi
+      LOGICAL, ALLOCATABLE, DIMENSION(:, :) :: all_pairs
+      LOGICAL, ALLOCATABLE, DIMENSION(:, :, :, :) :: ref_mask
+      CHARACTER(LEN=6) :: verdict
+      CHARACTER(LEN=500) :: line
+      REAL(KIND=dp) :: coeffs_kind_max0, pmax_blocks
+      TYPE(pair_list_type) :: list_ref
+      TYPE(pair_set_list_type), ALLOCATABLE, DIMENSION(:) :: set_list_ref
+      INTEGER, ALLOCATABLE, DIMENSION(:, :, :) :: lset_of
+
+      natom = SIZE(kind_of)
+      nkind = SIZE(basis_parameter)
+      n_absent = 0
+      n_all = 0
+      n_all_screened = 0
+      n_detail = 0
+      n_dup_images = 0
+      n_found = 0
+      n_l_sets = 0
+      n_missing = 0
+      n_nsgfl = 0
+      n_ref_atoms = 0
+      n_ref_sets = 0
+      n_unexpected = 0
+      ! The reference is asked for the whole system in one call, so set_list must hold the set pairs of every
+      ! atom pair: master sizes it (max_set*block_size)**2 per block, here block_size is effectively natom.
+      ALLOCATE (all_pairs(natom, natom), lset_of(nkind, 0:l_max, max_set_global), &
+                ref_mask(natom, natom, max_set_global, max_set_global), &
+                set_list_ref((max_set_global*natom)**2))
+      all_pairs = .TRUE.
+      lset_of = 0
+      ref_mask = .FALSE.
+      coeffs_kind_max0 = MAXVAL(screen_coeffs_kind(:, :)%x(2))
+      pmax_blocks = 0.0_dp
+      ! list%elements is fixed at max_atom_block**2, which a single whole-system call can overflow; refuse
+      ! rather than let build_pair_list write past it.
+      IF (natom*(natom + 1)/2 > SIZE(list_ref%elements)) THEN
+         WRITE (line, '(A,2(1X,A,I0),1X,A,A,1X,A,I0)') 'HFXPAIRLIST', 'irep=', irep, 'ispin=', ispin, &
+            'verdict=', 'SKIP', 'natom=', natom, 'reason=', 'reference list capacity exceeded'
+         PRINT '(A)', TRIM(line)
+         DEALLOCATE (all_pairs, lset_of, ref_mask, set_list_ref)
+         RETURN
+      END IF
+
+      ! Invert %global_set: lset_of(ikind, l, iset) is the reduced set of the (ikind, l) block that stands for
+      ! master's kind-level set iset, 0 where this kind has nothing of that l. Positions are never computed,
+      ! because a kind-level set spans every l in [lmin, lmax] and same-l sets are not contiguous.
+      DO ikind = 1, nkind
+         DO il = 0, l_max
+            DO k_set = 1, basis_parameter_l(ikind, il)%nset
+               iset = basis_parameter_l(ikind, il)%global_set(k_set)
+               IF (iset < 1 .OR. iset > max_set_global) THEN
+                  n_unexpected = n_unexpected + 1
+                  CALL report_pair_fail(ikind, iset, il, k_set, 'global_set out of range', n_detail)
+                  CYCLE
+               END IF
+               IF (lset_of(ikind, il, iset) /= 0) n_dup_images = n_dup_images + 1
+               lset_of(ikind, il, iset) = k_set
+            END DO
+         END DO
+      END DO
+      ! Pin the split to master's own per-l shell counts rather than to itself: a (kind, l) image must exist
+      ! exactly when that kind's set iset carries a shell of angular momentum l.
+      DO ikind = 1, nkind
+         IF (.NOT. ASSOCIATED(basis_parameter(ikind)%nsgfl)) CYCLE
+         DO iset = 1, MIN(basis_parameter(ikind)%nset, max_set_global)
+            DO il = 0, MIN(l_max, UBOUND(basis_parameter(ikind)%nsgfl, 1))
+               IF ((lset_of(ikind, il, iset) > 0) .NEQV. &
+                   (basis_parameter(ikind)%nsgfl(il, iset) > 0)) THEN
+                  n_nsgfl = n_nsgfl + 1
+                  CALL report_pair_fail(ikind, iset, il, 0, 'image disagrees with nsgfl', n_detail)
+               END IF
+            END DO
+         END DO
+      END DO
+
+      ! the reference: one call over all atoms, density screening off, exactly as requested
+      CALL build_pair_list(natom, list_ref, set_list_ref, 1, natom, 1, natom, kind_of, basis_parameter, &
+                           particle_set, do_periodic, screen_coeffs_set, screen_coeffs_kind, &
+                           coeffs_kind_max0, log10_eps_schwarz, cell, pmax_blocks, all_pairs)
+
+      ! Collect what the reference kept, as a mask over kind-level set pairs. An element whose set pairs all
+      ! screened out has an empty bounds slice; the builder legitimately drops such an atom pair, so it is
+      ! counted rather than compared.
+      n_ref_atoms = list_ref%n_element
+      DO i_element = 1, n_ref_atoms
+         IF (list_ref%elements(i_element)%set_bounds(1) > &
+             list_ref%elements(i_element)%set_bounds(2)) THEN
+            n_all_screened = n_all_screened + 1
+            CYCLE
+         END IF
+         iatom = list_ref%elements(i_element)%pair(1)
+         jatom = list_ref%elements(i_element)%pair(2)
+         IF (iatom < 1 .OR. iatom > natom .OR. jatom < 1 .OR. jatom > natom) CYCLE
+         DO k_set = list_ref%elements(i_element)%set_bounds(1), &
+            list_ref%elements(i_element)%set_bounds(2)
+            iset = set_list_ref(k_set)%pair(1)
+            jset = set_list_ref(k_set)%pair(2)
+            IF (iset < 1 .OR. iset > max_set_global .OR. jset < 1 .OR. jset > max_set_global) THEN
+               n_unexpected = n_unexpected + 1
+               CALL report_pair_fail(iatom, jatom, iset, jset, 'reference set out of range', n_detail)
+               CYCLE
+            END IF
+            ref_mask(iatom, jatom, iset, jset) = .TRUE.
+            n_ref_sets = n_ref_sets + 1
+         END DO
+      END DO
+
+      ! Coverage: every set pair the reference kept must reappear, under its %global_set image, in every
+      ! (la, lb) block that has an image of it. Finding the set pair proves the atom pair is there too, so
+      ! atom-pair coverage needs no separate test.
+      DO i_element = 1, n_ref_atoms
+         IF (list_ref%elements(i_element)%set_bounds(1) > &
+             list_ref%elements(i_element)%set_bounds(2)) CYCLE
+         iatom = list_ref%elements(i_element)%pair(1)
+         jatom = list_ref%elements(i_element)%pair(2)
+         ikind = kind_of(iatom)
+         jkind = kind_of(jatom)
+         IF (iatom < 1 .OR. iatom > natom .OR. jatom < 1 .OR. jatom > natom) CYCLE
+         DO k_set = list_ref%elements(i_element)%set_bounds(1), &
+            list_ref%elements(i_element)%set_bounds(2)
+            iset = set_list_ref(k_set)%pair(1)
+            jset = set_list_ref(k_set)%pair(2)
+            IF (iset < 1 .OR. iset > max_set_global .OR. jset < 1 .OR. jset > max_set_global) CYCLE
+            DO la = 0, l_max
+               iset_l = lset_of(ikind, la, iset)
+               IF (iset_l == 0) CYCLE
+               DO lb = 0, l_max
+                  jset_l = lset_of(jkind, lb, jset)
+                  IF (jset_l == 0) CYCLE
+                  n_all = n_all + 1
+                  ! the builder stores the (la, lb) block transposed, at atom_pairs(lb, la)
+                  i_match = find_atom_pair(atom_pairs(lb, la), iatom, jatom)
+                  IF (i_match == 0) THEN
+                     n_absent = n_absent + 1
+                     CALL report_pair_fail(iatom, jatom, la, lb, 'atom pair absent from per-l list', &
+                                           n_detail)
+                     CYCLE
+                  END IF
+                  ilo = atom_pairs(lb, la)%atom_list(i_match)%set_bounds(1)
+                  ihi = atom_pairs(lb, la)%atom_list(i_match)%set_bounds(2)
+                  IF (find_set_pair(atom_pairs(lb, la), ilo, ihi, iset_l, jset_l) == 0) THEN
+                     n_missing = n_missing + 1
+                     CALL report_pair_fail(iatom, jatom, la, lb, 'set pair absent from per-l list', &
+                                           n_detail)
+                  ELSE
+                     n_found = n_found + 1
+                  END IF
+               END DO
+            END DO
+         END DO
+      END DO
+
+      ! No superset: every per-l set pair must map back through %global_set to a set pair the reference kept
+      ! for the same atom pair. Together with the totals this says "cover", not "superset".
+      DO la = 0, l_max
+         DO lb = 0, l_max
+            ASSOCIATE (ll_list => atom_pairs(lb, la))
+               DO i_element = 1, INT(ll_list%atom_list_size)
+                  iatom = ll_list%atom_list(i_element)%atom1%atom_idx
+                  jatom = ll_list%atom_list(i_element)%atom2%atom_idx
+                  IF (iatom < 1 .OR. iatom > natom .OR. jatom < 1 .OR. jatom > natom) CYCLE
+                  ikind = kind_of(iatom)
+                  jkind = kind_of(jatom)
+                  DO ilo = ll_list%atom_list(i_element)%set_bounds(1), &
+                     ll_list%atom_list(i_element)%set_bounds(2)
+                     iset_l = ll_list%set_list(ilo)%set1
+                     jset_l = ll_list%set_list(ilo)%set2
+                     n_l_sets = n_l_sets + 1
+                     IF (iset_l < 1 .OR. jset_l < 1 .OR. &
+                         iset_l > SIZE(basis_parameter_l(ikind, la)%global_set) .OR. &
+                         jset_l > SIZE(basis_parameter_l(jkind, lb)%global_set)) THEN
+                        n_unexpected = n_unexpected + 1
+                        CALL report_pair_fail(iatom, jatom, la, lb, 'per-l set out of range', n_detail)
+                        CYCLE
+                     END IF
+                     iset = basis_parameter_l(ikind, la)%global_set(iset_l)
+                     jset = basis_parameter_l(jkind, lb)%global_set(jset_l)
+                     IF (iset < 1 .OR. jset < 1 .OR. iset > max_set_global .OR. &
+                         jset > max_set_global .OR. .NOT. ref_mask(iatom, jatom, iset, jset)) THEN
+                        n_unexpected = n_unexpected + 1
+                        CALL report_pair_fail(iatom, jatom, la, lb, 'per-l set pair not in reference', &
+                                              n_detail)
+                     END IF
+                  END DO
+               END DO
+            END ASSOCIATE
+         END DO
+      END DO
+
+      verdict = 'PASS'
+      IF (n_absent /= 0 .OR. n_missing /= 0 .OR. n_unexpected /= 0 .OR. &
+          n_dup_images /= 0 .OR. n_nsgfl /= 0) verdict = 'FAIL'
+      ! expect == found == per_l_sets states the cover is exact, not merely a superset
+      WRITE (line, '(A,2(1X,A,I0),1X,A,A,14(1X,A,I0))') 'HFXPAIRLIST', 'irep=', irep, 'ispin=', ispin, &
+         'verdict=', TRIM(verdict), 'ref_atoms=', n_ref_atoms, 'ref_sets=', n_ref_sets, &
+         'expect=', n_all, 'found=', n_found, 'per_l_sets=', n_l_sets, 'absent=', n_absent, &
+         'missing=', n_missing, 'unexpected=', n_unexpected, 'dup_images=', n_dup_images, &
+         'nsgfl_mismatch=', n_nsgfl, 'all_screened=', n_all_screened, 'natom=', natom, &
+         'l_max=', l_max, 'max_set=', max_set_global
+      PRINT '(A)', TRIM(line)
+
+      ! atom_pairs belongs to the caller, which also frees it
+      DEALLOCATE (all_pairs, lset_of, ref_mask, set_list_ref)
+
+   CONTAINS
+
+! **************************************************************************************************
+!> Count a mismatch and itemise the first few
+      SUBROUTINE report_pair_fail(i1, i2, i3, i4, what, n_detail)
+         INTEGER, INTENT(IN) :: i1
+         INTEGER, INTENT(IN) :: i2
+         INTEGER, INTENT(IN) :: i3
+         INTEGER, INTENT(IN) :: i4
+         CHARACTER(LEN=*), INTENT(IN) :: what
+         INTEGER, INTENT(INOUT) :: n_detail
+         IF (n_detail < 8) THEN
+            n_detail = n_detail + 1
+            WRITE (line, '(A,4(1X,A,I0),1X,A,A)') 'HFXPAIRFAIL', 'i=', i1, 'j=', i2, &
+               'la=', i3, 'lb=', i4, '->', TRIM(what)
+            PRINT '(A)', TRIM(line)
+         END IF
+      END SUBROUTINE report_pair_fail
+
+! **************************************************************************************************
+!> Index of the atom pair (iatom, jatom) in one per-l list, 0 if absent
+      INTEGER FUNCTION find_atom_pair(pair_list, iatom, jatom)
+
+         TYPE(hfx_libheric_atom_pair_list_type), INTENT(IN) :: pair_list
+         INTEGER, INTENT(IN) :: iatom
+         INTEGER, INTENT(IN) :: jatom
+
+         INTEGER :: i
+
+         find_atom_pair = 0
+         IF (.NOT. ALLOCATED(pair_list%atom_list)) RETURN
+         DO i = 1, INT(MIN(pair_list%atom_list_size, INT(SIZE(pair_list%atom_list), int_8)))
+            IF (pair_list%atom_list(i)%atom1%atom_idx == iatom .AND. &
+                pair_list%atom_list(i)%atom2%atom_idx == jatom) THEN
+               find_atom_pair = i
+               RETURN
+            END IF
+         END DO
+
+      END FUNCTION find_atom_pair
+
+! **************************************************************************************************
+!> 1 if the set pair (iset_l, jset_l) occurs in pair_list%set_list(ilow:ihigh), 0 if not. Takes the whole
+!> block rather than its set_list: hfx_libheric_set_pair_type is private in hfx_pair_list_methods, and the
+!> bounds index a flat list shared by all atom pairs of the block, so the block is the natural unit.
+      INTEGER FUNCTION find_set_pair(pair_list, ilow, ihigh, iset_l, jset_l)
+
+         TYPE(hfx_libheric_atom_pair_list_type), INTENT(IN) :: pair_list
+         INTEGER(int_8), INTENT(IN) :: ilow
+         INTEGER(int_8), INTENT(IN) :: ihigh
+         INTEGER, INTENT(IN) :: iset_l
+         INTEGER, INTENT(IN) :: jset_l
+
+         INTEGER(int_8) :: i
+
+         find_set_pair = 0
+         DO i = MAX(ilow, 1_int_8), MIN(ihigh, INT(SIZE(pair_list%set_list), int_8))
+            IF (pair_list%set_list(i)%set1 == iset_l .AND. pair_list%set_list(i)%set2 == jset_l) THEN
+               find_set_pair = INT(i)
+               RETURN
+            END IF
+         END DO
+
+      END FUNCTION find_set_pair
+
+   END SUBROUTINE hfx_libheric_verify_pair_lists
 
    #:include "hfx_get_pmax_val.fypp"
 

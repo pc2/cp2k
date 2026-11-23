@@ -228,7 +228,7 @@ CONTAINS
 !> \return ...
 ! **************************************************************************************************
    LOGICAL FUNCTION hfx_libheric_initialize(mpi_rank) RESULT(initialized)
-      INTEGER, INTENT(IN) :: mpi_rank
+      INTEGER, INTENT(IN)                                :: mpi_rank
 
       initialized = .FALSE.
       MARK_USED(mpi_rank)
@@ -246,8 +246,10 @@ CONTAINS
 !> \param devices ...
 ! **************************************************************************************************
    SUBROUTINE hfx_libheric_query_accelerator_devices(kinds, devices)
-      TYPE(hfx_libheric_acc_kind), DIMENSION(:), INTENT(IN)                 :: kinds
-      TYPE(hfx_libheric_acc_device), ALLOCATABLE, DIMENSION(:), INTENT(OUT) :: devices
+      TYPE(hfx_libheric_acc_kind), DIMENSION(:), &
+         INTENT(IN)                                      :: kinds
+      TYPE(hfx_libheric_acc_device), ALLOCATABLE, &
+         DIMENSION(:), INTENT(OUT)                       :: devices
 
       ALLOCATE (devices(0))
       MARK_USED(kinds)

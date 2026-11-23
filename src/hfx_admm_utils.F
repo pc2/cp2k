@@ -1290,7 +1290,7 @@ CONTAINS
                ! Dispatch to the libheric ERI backend (ADR-0009 D5): this is the production site, not
                ! scaffolding - it stays. Same site and guard as the accuracy-bug branch.
                IF (x_data(irep, 1)%general_parameter%hfx_library == hfx_library_is_libheric) THEN
-                  CALL hfx_libheric_integrate_four_center(qs_env, x_data, matrix_ks_orb, eh1, &
+                  CALL hfx_libheric_integrate_four_center(qs_env, x_data(irep, 1), matrix_ks_orb, eh1, &
                                                           rho_ao_orb, hfx_sections, para_env, &
                                                           s_mstruct_changed, irep, &
                                                           distribute_fock_matrix, ispin)
