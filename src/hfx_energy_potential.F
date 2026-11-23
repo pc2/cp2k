@@ -73,7 +73,7 @@ MODULE hfx_energy_potential
                               do_potential_short, &
                               do_potential_coulomb, &
                               hfx_do_eval_energy, &
-                              hfx_library_is_libint, hfx_library_is_libGint, hfx_library_is_both
+                              hfx_library_is_libint, hfx_library_is_libGint, hfx_library_is_both, hfx_library_is_libheric
 
    USE input_section_types, ONLY: section_vals_type
    USE kinds, ONLY: default_string_length, &
@@ -471,6 +471,14 @@ CONTAINS
       nprim_ints = 0_int_8
       neris_tmp = 0_int_8
       max_val_memory = 1_int_8
+
+      ! DELETE-BEFORE-PULL-REQUEST (basis-verify): tripwire for undispatched call sites. This is the
+      ! libint/libGint reference routine, so reaching it with libheric selected means the caller has no
+      ! hfx_libheric_integrate_four_center dispatch. The flags set below cover only libint, libGint and
+      ! both, so without this abort the engine is never chosen and exchange comes out silently as zero.
+      IF (general_parameter%hfx_library == hfx_library_is_libheric) THEN
+         CPABORT("libheric reached the libint/libGint reference - no dispatch at this call site")
+      END IF
 
       ! Set the integral engine
       IF (general_parameter%hfx_library == hfx_library_is_libint) THEN
@@ -3013,6 +3021,10 @@ CONTAINS
       CALL hfx_libheric_create_basis_types(basis_parameter, basis_parameter_l, l_max, &
                                            dft_control%qs_control%eps_pgf_orb)
 
+      ! DELETE-BEFORE-PULL-REQUEST (basis-verify): test-only lossless-repacking check; the subroutine it
+      ! calls carries the same marker and must go with it.
+      CALL hfx_libheric_verify_basis_tables(basis_parameter, basis_parameter_l, l_max, irep, ispin)
+
       CALL m_memory(curr_memory)
 
       IF (my_geo_change) THEN
@@ -3039,6 +3051,235 @@ CONTAINS
       MARK_USED(is_anti_symmetric)
 
    END SUBROUTINE hfx_libheric_integrate_four_center
+
+! DELETE-BEFORE-PULL-REQUEST: test-only checker. Delete this routine together with its CALL in
+! hfx_libheric_integrate_four_center; no production code calls it. Riding into
+! libheric-interface-minimal is fine, into an upstream pull request it is not.
+!
+! **************************************************************************************************
+!> BRANCH-ONLY TEST HARNESS (basis-verify): verification scaffolding, delete before any pull request.
+!>
+!> Checks that basis_parameter_l is a lossless re-packing of basis_parameter:
+!>  - the (kind,l) tables PARTITION the basis: every shell of every set appears in exactly one table,
+!>    for its own l, once - so a shell silently dropped by a too small l_max, or one placed in the
+!>    wrong table, is caught;
+!>  - the payload is identical after the index remap: npgf, nsgf, nshell, first_sgf, zet, gcc and the
+!>    sphi coset windows reached through both layouts' offsets;
+!>  - radii are NOT compared (a per-l subset legitimately has smaller radii, ADR-0004 D15), and the
+!>    trailing sphi column produced by the post-incremented sgf_ctr is reported, not judged.
+!>
+!> Prints one HFXBASISVERIFY line per call, one HFXBASISKIND line per kind, up to 8 HFXBASISFAIL
+!> lines. Never aborts - the caller still ends in CPABORT, so a checked run cannot be mistaken for a
+!> completed calculation.
+! **************************************************************************************************
+   SUBROUTINE hfx_libheric_verify_basis_tables(basis_parameter, basis_parameter_l, l_max, irep, ispin)
+
+      TYPE(hfx_basis_type), DIMENSION(:), POINTER, INTENT(IN) :: basis_parameter
+      TYPE(hfx_libheric_basis_type), DIMENSION(:, :), &
+         ALLOCATABLE, INTENT(IN)                              :: basis_parameter_l
+      INTEGER, INTENT(IN)                                      :: l_max
+      INTEGER, INTENT(IN)                                      :: irep
+      INTEGER, INTENT(IN)                                      :: ispin
+
+      INTEGER :: col_red, col_src, first_pgf, first_pgf_red, isgf, ishl, ishl_red, iset, &
+                 iset_red, ikind, ipgf, l, l_max_src, max_shl_src, n_detail, n_mis, &
+                 n_shl_expect, n_sgf_expect, n_set_src, n_shell_tot, n_sgf_tot, n_mixed, &
+                 n_mixed_kind, n_kind, sgf_sum_l, shl_sum_l, tail_cols, tail_cols_lo, tail_cols_hi
+      LOGICAL, DIMENSION(:, :), ALLOCATABLE :: seen
+      REAL(dp) :: maxdiff, maxdiff_all, tail_max_all
+      CHARACTER(LEN=4) :: verdict
+      CHARACTER(LEN=400) :: line
+      !> One A descriptor per label, one value per A: the two counts are then trivially checkable.
+      CHARACTER(LEN=*), PARAMETER :: fmt_kind = '(A,A,I0,A,I0,A,I0,A,I0,A,I0,A,I0,A,I0,A,ES9.2)'
+      CHARACTER(LEN=*), PARAMETER :: fmt_verify = &
+                                     '(A,A,I0,A,I0,A,A,A,I0,A,I0,A,I0,A,I0,A,I0,A,ES13.5E2,A,I0,A,I0,A,ES13.5E2)'
+
+      n_kind = SIZE(basis_parameter)
+      n_mis = 0
+      n_detail = 0
+      n_mixed = 0
+      maxdiff_all = 0.0_dp
+      tail_max_all = 0.0_dp
+      tail_cols_lo = 0
+      tail_cols_hi = 0
+
+      IF (.NOT. ALLOCATED(basis_parameter_l)) THEN
+         WRITE (line, '(A,A,I0,A,I0,A,A)') 'HFXBASISVERIFY', ' irep=', irep, ' ispin=', ispin, &
+            ' verdict=', 'FAIL tables not allocated'
+         PRINT '(A)', TRIM(line)
+         RETURN
+      END IF
+
+      DO ikind = 1, n_kind
+         ASSOCIATE (src => basis_parameter(ikind))
+
+            n_set_src = src%nset
+            n_shell_tot = SUM(src%nshell(1:n_set_src))
+            n_sgf_tot = src%nsgf_total
+            l_max_src = MAXVAL(src%lmax(1:n_set_src))
+            max_shl_src = MAXVAL(src%nshell(1:n_set_src))
+            ALLOCATE (seen(max_shl_src, n_set_src), SOURCE=.FALSE.)
+            n_mixed_kind = 0
+            DO iset = 1, n_set_src
+               IF (src%lmin(iset) < src%lmax(iset)) n_mixed_kind = n_mixed_kind + 1
+            END DO
+            n_mixed = n_mixed + n_mixed_kind
+
+            sgf_sum_l = 0
+            shl_sum_l = 0
+            DO l = 0, l_max
+               sgf_sum_l = sgf_sum_l + basis_parameter_l(ikind, l)%nsgf_total
+               shl_sum_l = shl_sum_l + basis_parameter_l(ikind, l)%nshellsets
+            END DO
+            IF (sgf_sum_l /= n_sgf_tot) CALL report_fail(ikind, l_max, 0, 0, &
+                                                         'SUM(nsgf_total over l) != nsgf_total')
+            IF (shl_sum_l /= n_shell_tot) CALL report_fail(ikind, l_max, 0, 0, &
+                                                           'SUM(nshellsets over l) != nshell total')
+
+            DO l = 0, l_max
+               ASSOCIATE (bp => basis_parameter_l(ikind, l))
+
+                  tail_cols = SIZE(bp%sphi, 2) - bp%nsgf_total
+                  tail_cols_lo = MIN(tail_cols_lo, tail_cols)
+                  tail_cols_hi = MAX(tail_cols_hi, tail_cols)
+                  IF (SIZE(bp%sphi, 2) > bp%nsgf_total .AND. SIZE(bp%sphi, 1) > 0) THEN
+                     tail_max_all = MAX(tail_max_all, MAXVAL(ABS(bp%sphi(:, bp%nsgf_total + 1:))))
+                  END IF
+
+                  DO iset_red = 1, bp%nset
+                     iset = bp%global_set(iset_red)
+                     IF (iset < 1 .OR. iset > n_set_src) THEN
+                        CALL report_fail(ikind, l, iset_red, 0, 'global_set out of range')
+                        CYCLE
+                     END IF
+                     IF (.NOT. (src%lmin(iset) <= l .AND. l <= src%lmax(iset))) THEN
+                        CALL report_fail(ikind, l, iset, 0, 'set does not span this l')
+                     END IF
+                     IF (bp%npgf(iset_red) /= src%npgf(iset)) THEN
+                        CALL report_fail(ikind, l, iset, 0, 'npgf differs')
+                     END IF
+
+                     n_shl_expect = 0
+                     DO ishl = 1, src%nshell(iset)
+                        IF (src%nl(ishl, iset) == l) n_shl_expect = n_shl_expect + 1
+                     END DO
+                     IF (bp%nshell(iset_red) /= n_shl_expect) THEN
+                        CALL report_fail(ikind, l, iset, 0, 'nshell differs')
+                     END IF
+                     n_sgf_expect = n_shl_expect*nso(l)
+                     IF (bp%nsgf(iset_red) /= n_sgf_expect) THEN
+                        CALL report_fail(ikind, l, iset, 0, 'nsgf differs')
+                     END IF
+
+                     IF (bp%npgf(iset_red) > 0) THEN
+                        maxdiff = MAXVAL(ABS(bp%zet(1:bp%npgf(iset_red), iset_red) &
+                                             - src%zet(1:bp%npgf(iset_red), iset)))
+                        maxdiff_all = MAX(maxdiff_all, maxdiff)
+                     END IF
+
+                     DO ishl_red = 1, bp%nshell(iset_red)
+                        ishl = bp%global_shl(ishl_red, iset_red)
+                        IF (ishl < 1 .OR. ishl > src%nshell(iset)) THEN
+                           CALL report_fail(ikind, l, iset, ishl_red, 'global_shl out of range')
+                           CYCLE
+                        END IF
+                        IF (src%nl(ishl, iset) /= l) THEN
+                           CALL report_fail(ikind, l, iset, ishl, 'shell l != table l')
+                        END IF
+                        IF (seen(ishl, iset)) THEN
+                           CALL report_fail(ikind, l, iset, ishl, 'shell covered twice')
+                        END IF
+                        seen(ishl, iset) = .TRUE.
+
+                        IF (bp%npgf(iset_red) > 0) THEN
+                           maxdiff = MAXVAL(ABS(bp%gcc(1:bp%npgf(iset_red), ishl_red, iset_red) &
+                                                - src%gcc(1:bp%npgf(iset_red), ishl, iset)))
+                           maxdiff_all = MAX(maxdiff_all, maxdiff)
+
+                           DO isgf = 0, nso(l) - 1
+                              col_red = bp%first_sgf(ishl_red, iset_red) + isgf
+                              col_src = src%first_sgf(ishl, iset) + isgf
+                              IF (col_red < 1 .OR. col_red > SIZE(bp%sphi, 2) .OR. &
+                                  col_src < 1 .OR. col_src > SIZE(src%sphi, 2)) THEN
+                                 CALL report_fail(ikind, l, iset, ishl, 'sphi column out of range')
+                                 CYCLE
+                              END IF
+                              DO ipgf = 1, bp%npgf(iset_red)
+                                 first_pgf_red = 1 + (ipgf - 1)*nco(l)
+                                 first_pgf = 1 + (ipgf - 1)*ncoset(src%lmax(iset)) + ncoset(l - 1)
+                                 IF (first_pgf_red + nco(l) - 1 > SIZE(bp%sphi, 1) .OR. &
+                                     first_pgf + nco(l) - 1 > SIZE(src%sphi, 1)) THEN
+                                    CALL report_fail(ikind, l, iset, ishl, &
+                                                     'sphi row out of range')
+                                    CYCLE
+                                 END IF
+                                 maxdiff = MAXVAL(ABS(bp%sphi(first_pgf_red: &
+                                                              first_pgf_red + nco(l) - 1, &
+                                                              col_red) &
+                                                      - src%sphi(first_pgf:first_pgf + nco(l) - 1, &
+                                                                 col_src)))
+                                 maxdiff_all = MAX(maxdiff_all, maxdiff)
+                              END DO
+                           END DO
+                        END IF
+                     END DO
+                  END DO
+               END ASSOCIATE
+            END DO
+
+            DO iset = 1, n_set_src
+               DO ishl = 1, src%nshell(iset)
+                  IF (.NOT. seen(ishl, iset)) THEN
+                     IF (src%nl(ishl, iset) > l_max) THEN
+                        CALL report_fail(ikind, src%nl(ishl, iset), iset, ishl, &
+                                         'shell l exceeds l_max, silently dropped')
+                     ELSE
+                        CALL report_fail(ikind, src%nl(ishl, iset), iset, ishl, &
+                                         'shell covered by no table')
+                     END IF
+                  END IF
+               END DO
+            END DO
+            DEALLOCATE (seen)
+
+            WRITE (line, fmt_kind) 'HFXBASISKIND', ' irep=', irep, ' kind=', ikind, ' nset=', &
+               n_set_src, ' shell=', n_shell_tot, ' sgf=', n_sgf_tot, ' lmax_basis=', l_max_src, &
+               ' mixed_sets=', n_mixed_kind, ' kind_radius=', src%kind_radius
+            PRINT '(A)', TRIM(line)
+
+         END ASSOCIATE
+      END DO
+
+      IF (n_mis == 0 .AND. maxdiff_all == 0.0_dp) THEN
+         verdict = 'PASS'
+      ELSE
+         verdict = 'FAIL'
+      END IF
+      WRITE (line, fmt_verify) 'HFXBASISVERIFY', ' irep=', irep, ' ispin=', ispin, ' verdict=', &
+         TRIM(verdict), ' mismatches=', n_mis, ' kind=', n_kind, ' mixed_sets=', n_mixed, &
+         ' tables=', n_kind*(l_max + 1), ' l_max=', l_max, ' maxdiff=', maxdiff_all, &
+         ' tail_lo=', tail_cols_lo, ' tail_hi=', tail_cols_hi, ' tail_max=', tail_max_all
+      PRINT '(A)', TRIM(line)
+
+   CONTAINS
+
+! **************************************************************************************************
+!> Count a mismatch and itemise the first few
+      SUBROUTINE report_fail(ikind, l, iset, ishl, what)
+         INTEGER, INTENT(IN) :: ikind, l, iset, ishl
+         CHARACTER(LEN=*), INTENT(IN) :: what
+
+         n_mis = n_mis + 1
+         IF (n_detail < 8) THEN
+            n_detail = n_detail + 1
+            WRITE (line, '(A,4(1X,A,I0),1X,A,A)') 'HFXBASISFAIL', 'kind=', ikind, ' l=', l, &
+               ' set=', iset, ' shl=', ishl, '->', TRIM(what)
+            PRINT '(A)', TRIM(line)
+         END IF
+      END SUBROUTINE report_fail
+
+   END SUBROUTINE hfx_libheric_verify_basis_tables
+   ! DELETE-BEFORE-PULL-REQUEST: end of the test-only checker; its header states the full deletion set.
 
    #:include "hfx_get_pmax_val.fypp"
 

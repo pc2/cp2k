@@ -57,8 +57,7 @@ MODULE hfx_types
    USE input_constants,                 ONLY: &
         do_hfx_auto_shells, do_potential_coulomb, do_potential_gaussian, do_potential_id, &
         do_potential_long, do_potential_mix_cl, do_potential_mix_cl_trunc, do_potential_mix_lg, &
-        do_potential_short, do_potential_truncated, hfx_library_is_libheric, hfx_ri_do_2c_diag, &
-        hfx_ri_do_2c_iter
+        do_potential_short, do_potential_truncated, hfx_ri_do_2c_diag, hfx_ri_do_2c_iter
    USE input_cp2k_hfx,                  ONLY: ri_mo,&
                                               ri_pmat
    USE input_section_types,             ONLY: section_vals_get,&
@@ -667,8 +666,6 @@ CONTAINS
             actual_x_data%general_parameter%treat_lsd_in_core = logic_val
 
             CALL section_vals_val_get(hfx_section, "HFX_LIBRARY", i_val=int_val, i_rep_section=irep)
-            !TODO: implement the libheric code path
-            IF (int_val == hfx_library_is_libheric) CPABORT("HFX_LIBRARY libheric is not yet implemented")
             actual_x_data%general_parameter%hfx_library = int_val
 
             hfx_ri_section => section_vals_get_subs_vals(hfx_section, "RI")
@@ -1864,6 +1861,7 @@ CONTAINS
       DO ikind = 1, nkind
          orb_a => basis_parameter(ikind)
          !! Use temporary gto_basis_set to re-init orb_radii per l
+         NULLIFY (orb_basis_reduced)
          CALL allocate_gto_basis_set(orb_basis_reduced)
          max_co = SIZE(orb_a%sphi, 1)
          max_pgf_a = MAXVAL(orb_a%npgf(1:orb_a%nset))
@@ -1932,7 +1930,7 @@ CONTAINS
                ALLOCATE (bp%npgf(iset_red))
                ALLOCATE (bp%zet(max_pgf, iset_red))
                ALLOCATE (bp%gcc(max_pgf, max_shl, iset_red))
-               ALLOCATE (bp%sphi(max_pgf*nco(l), sgf_ctr))
+               ALLOCATE (bp%sphi(max_pgf*nco(l), sgf_ctr - 1))
                ALLOCATE (bp%nsgf(iset_red))
                ALLOCATE (bp%first_sgf(max_shl, iset_red))
                ALLOCATE (bp%nshell(iset_red))
@@ -1945,7 +1943,7 @@ CONTAINS
                bp%nset = orb_basis_reduced%nset
                bp%zet(:, :) = orb_basis_reduced%zet(1:max_pgf, 1:iset_red)
                bp%gcc(:, :, :) = orb_basis_reduced%gcc(1:max_pgf, 1:max_shl, 1:iset_red)
-               bp%sphi(:, :) = orb_basis_reduced%sphi(1:max_pgf*nco(l), 1:sgf_ctr)
+               bp%sphi(:, :) = orb_basis_reduced%sphi(1:max_pgf*nco(l), 1:sgf_ctr - 1)
                bp%nsgf(:) = orb_basis_reduced%nsgf_set(1:iset_red)
                bp%first_sgf(:, :) = orb_basis_reduced%first_sgf(1:max_shl, 1:iset_red)
                bp%nsgf_total = SUM(orb_basis_reduced%nsgf_set(1:iset_red))
