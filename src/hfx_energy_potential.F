@@ -2964,11 +2964,13 @@ CONTAINS
       INTEGER                                            :: handle, ikind, iw, l_max, max_npgf, &
                                                             max_nsgf_total, max_nsgf_total_l, max_set, &
                                                             max_set_global, max_shl, natom, nkind
+      INTEGER                                            :: handle_getP, iatom, jatom, my_nspins
       INTEGER(int_8)                                     :: curr_memory
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: kind_of, max_set_l
       LOGICAL                                            :: do_periodic, do_p_screening
       LOGICAL                                            :: is_anti_symmetric, my_geo_change
-      REAL(dp)                                           :: eps_schwarz, log10_eps_schwarz
+      REAL(dp)                                           :: eps_schwarz, fac, log10_eps_schwarz
+      REAL(dp), DIMENSION(:, :), POINTER                 :: full_density_alpha, full_density_beta
       TYPE(atomic_kind_type), DIMENSION(:), POINTER      :: atomic_kind_set
       TYPE(cell_type), POINTER                           :: cell
       TYPE(cp_logger_type), POINTER                      :: logger
@@ -2990,8 +2992,13 @@ CONTAINS
       my_geo_change = geometry_did_change
       IF (ispin == 2) my_geo_change = .FALSE.
 
+      my_nspins = 0
+      IF (PRESENT(nspins)) my_nspins = nspins
+
       logger => cp_get_default_logger()
 
+      ! Number of image matrices in k-point calculations (nkimages == 1 -> no kpoints)
+      CPASSERT(SIZE(rho_ao, 2) == 1)
       is_anti_symmetric = dbcsr_get_matrix_type(rho_ao(1, 1)%matrix) == dbcsr_type_antisymmetric
 
       IF (my_geo_change) THEN
@@ -3016,6 +3023,7 @@ CONTAINS
       IF (.NOT. hfx_libheric_initialize(para_env%mepos)) CPABORT("Failed to initialize libheric")
 
       CALL get_qs_env(qs_env=qs_env, cell=cell, dft_control=dft_control)
+      IF (my_nspins == 0) my_nspins = dft_control%nspins
       do_periodic = x_data%periodic_parameter%do_periodic
       IF (do_periodic) THEN
          !! Rebuild neighbor lists in case the cell has changed (i.e. NPT MD)
@@ -3111,6 +3119,111 @@ CONTAINS
                                           x_data%screen_funct_coeffs_kind, log10_eps_schwarz, cell, &
                                           max_set_global, atom_pairs, irep, ispin)
 
+      !! Calculate helper array that stores if a certain atomic pair is associated in the KS matrix
+      IF (my_geo_change) THEN
+         CALL get_atomic_block_maps(ks_matrix(1, 1)%matrix, basis_parameter, kind_of, &
+                                    x_data%is_assoc_atomic_block, x_data%number_of_p_entries, &
+                                    para_env, x_data%atomic_block_offset, x_data%set_offset, &
+                                    x_data%block_offset, x_data%map_atoms_to_cpus, nkind)
+
+         !! Get occupation of KS-matrix
+         outer: DO iatom = 1, natom
+            DO jatom = iatom, natom
+               IF (x_data%is_assoc_atomic_block(jatom, iatom) == 0) THEN
+                  CALL cp_warn(__LOCATION__, &
+                               "The Kohn Sham matrix is not 100% occupied. This "// &
+                               "may result in incorrect Hartree-Fock results. Setting "// &
+                               "MIN_PAIR_LIST_RADIUS to -1 in the QS section ensures a "// &
+                               "fully occupied KS matrix. For more information "// &
+                               "see FAQ: https://www.cp2k.org/faq:hfx_eps_warning")
+                  EXIT outer
+               END IF
+            END DO
+         END DO outer
+      END IF
+
+      !! Get the full density from all the processors
+      NULLIFY (full_density_alpha, full_density_beta)
+      ALLOCATE (full_density_alpha(x_data%block_offset(para_env%num_pe + 1), 1))
+      IF (.NOT. x_data%general_parameter%treat_lsd_in_core .OR. my_nspins == 1) THEN
+         CALL timeset(routineN//"_getP", handle_getP)
+         CALL get_full_density(para_env, full_density_alpha(:, 1), rho_ao(ispin, 1)%matrix, &
+                               x_data%number_of_p_entries, x_data%block_offset, &
+                               kind_of, basis_parameter, get_max_vals_spin=.FALSE., &
+                               antisymmetric=is_anti_symmetric)
+
+         IF (my_nspins == 2) THEN
+            ALLOCATE (full_density_beta(x_data%block_offset(para_env%num_pe + 1), 1))
+            CALL get_full_density(para_env, full_density_beta(:, 1), rho_ao(2, 1)%matrix, &
+                                  x_data%number_of_p_entries, x_data%block_offset, &
+                                  kind_of, basis_parameter, get_max_vals_spin=.FALSE., &
+                                  antisymmetric=is_anti_symmetric)
+         END IF
+         CALL timestop(handle_getP)
+
+         !! Calculate the max values of the density matrix actual_pmax stores the data from the actual density matrix
+         !! and x_data%initial_p stores the same for the initial guess. The initial guess is updated only in the case of
+         !! a changed geometry
+         IF (do_p_screening) THEN
+            IF (my_geo_change) THEN
+               CALL update_pmax_mat(x_data%initial_p, x_data%map_atom_to_kind_atom, &
+                                    x_data%set_offset, x_data%atomic_block_offset, &
+                                    x_data%pmax_atom, full_density_alpha, full_density_beta, &
+                                    natom, kind_of, basis_parameter, nkind, &
+                                    x_data%is_assoc_atomic_block, my_nspins)
+            END IF
+         END IF
+      ELSE
+         IF (do_p_screening) THEN
+            CALL timeset(routineN//"_getP", handle_getP)
+            CALL get_full_density(para_env, full_density_alpha(:, 1), rho_ao(1, 1)%matrix, &
+                                  x_data%number_of_p_entries, x_data%block_offset, &
+                                  kind_of, basis_parameter, get_max_vals_spin=.TRUE., &
+                                  rho_beta=rho_ao(2, 1)%matrix, antisymmetric=is_anti_symmetric)
+            CALL timestop(handle_getP)
+
+            !! Calculate the max values of the density matrix actual_pmax stores the data from the actual density matrix
+            !! and x_data%initial_p stores the same for the initial guess. The initial guess is updated only in the case of
+            !! a changed geometry
+            IF (my_geo_change) THEN
+               CALL update_pmax_mat(x_data%initial_p, x_data%map_atom_to_kind_atom, &
+                                    x_data%set_offset, x_data%atomic_block_offset, &
+                                    x_data%pmax_atom, full_density_alpha, full_density_beta, &
+                                    natom, kind_of, basis_parameter, nkind, &
+                                    x_data%is_assoc_atomic_block, my_nspins)
+            END IF
+         END IF
+         ! ** Now get the density(ispin)
+         CALL get_full_density(para_env, full_density_alpha(:, 1), rho_ao(ispin, 1)%matrix, &
+                               x_data%number_of_p_entries, x_data%block_offset, &
+                               kind_of, basis_parameter, get_max_vals_spin=.FALSE., &
+                               antisymmetric=is_anti_symmetric)
+      END IF
+
+      ALLOCATE (x_data%full_ks_alpha(x_data%block_offset(para_env%num_pe + 1), 1))
+      x_data%full_ks_alpha = 0.0_dp
+
+      IF (.NOT. x_data%general_parameter%treat_lsd_in_core) THEN
+         IF (my_nspins == 2) THEN
+            ALLOCATE (x_data%full_ks_beta(x_data%block_offset(para_env%num_pe + 1), 1))
+            x_data%full_ks_beta = 0.0_dp
+         END IF
+      END IF
+
+      !! Initialize a prefactor depending on the fraction and the number of spins
+      IF (my_nspins == 1) THEN
+         fac = 0.5_dp*x_data%general_parameter%fraction
+      ELSE
+         fac = 1.0_dp*x_data%general_parameter%fraction
+      END IF
+
+      !! Clean up: nothing consumes the densities or the K buffer until the submission loops land, so
+      !! they are released here, as hfx_libheric_free_atom_pair_lists does for the pair lists.
+      DEALLOCATE (full_density_alpha, x_data%full_ks_alpha)
+      IF (.NOT. x_data%general_parameter%treat_lsd_in_core .AND. my_nspins == 2) THEN
+         DEALLOCATE (full_density_beta, x_data%full_ks_beta)
+      END IF
+
       CALL hfx_libheric_free_atom_pair_lists(l_max, atom_pairs)
 
       CALL m_memory(curr_memory)
@@ -3133,10 +3246,7 @@ CONTAINS
       CALL timestop(handle)
 
       CPABORT("HFX_LIBRARY libheric is not yet implemented")
-      MARK_USED(ks_matrix)
       MARK_USED(distribute_fock_matrix)
-      MARK_USED(nspins)
-      MARK_USED(is_anti_symmetric)
 
    END SUBROUTINE hfx_libheric_integrate_four_center
 
