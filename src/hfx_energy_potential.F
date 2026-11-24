@@ -31,7 +31,8 @@ MODULE hfx_energy_potential
                                  cp_print_key_finished_output, &
                                  cp_print_key_should_output, &
                                  cp_print_key_unit_nr
-   USE message_passing, ONLY: mp_para_env_type
+   USE message_passing, ONLY: mp_para_env_type, &
+                              mp_win_type
    USE cp_dbcsr_api, ONLY: dbcsr_copy, &
                            dbcsr_get_matrix_type, &
                            dbcsr_p_type, &
@@ -49,7 +50,13 @@ MODULE hfx_energy_potential
                                       hfx_get_single_cache_element, &
                                       hfx_reset_cache_and_container
    USE hfx_contract_block, ONLY: contract_block
-   USE hfx_libheric_wrapper, ONLY: hfx_libheric_initialize
+   USE hfx_libheric_wrapper, ONLY: hfx_libheric_acc_device, &
+                                   hfx_libheric_acc_kind, &
+                                   hfx_libheric_accelerator_context, &
+                                   hfx_libheric_create_accelerator_contexts, &
+                                   hfx_libheric_free_accelerator_contexts, &
+                                   hfx_libheric_initialize, &
+                                   hfx_libheric_query_accelerator_devices
    USE hfx_load_balance_methods, ONLY: collect_load_balance_info, &
                                        hfx_load_balance, &
                                        hfx_update_load_balance
@@ -2961,27 +2968,39 @@ CONTAINS
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'hfx_libheric_integrate_four_center'
 
-      INTEGER                                            :: handle, ikind, iw, l_max, max_npgf, &
+      INTEGER                                            :: handle, i, ikind, iw, l_max, max_npgf, &
                                                             max_nsgf_total, max_nsgf_total_l, max_set, &
                                                             max_set_global, max_shl, natom, nkind
-      INTEGER                                            :: handle_getP, iatom, jatom, my_nspins
+      INTEGER                                            :: handle_getP, iatom, jatom, my_nspins, &
+                                                            n_classes_on_rank, n_quartet_classes, &
+                                                            quartet_class_idx
       INTEGER(int_8)                                     :: curr_memory
-      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: kind_of, max_set_l
+      INTEGER(int_8), ALLOCATABLE, DIMENSION(:)          :: n_quartets
+      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: kind_of, max_set_l, next_quartet_buf, &
+                                                            next_quartet_idx
       LOGICAL                                            :: do_periodic, do_p_screening
       LOGICAL                                            :: is_anti_symmetric, my_geo_change
       REAL(dp)                                           :: eps_schwarz, fac, log10_eps_schwarz
+      REAL(dp), ALLOCATABLE, DIMENSION(:)                :: timings
       REAL(dp), DIMENSION(:, :), POINTER                 :: full_density_alpha, full_density_beta
       TYPE(atomic_kind_type), DIMENSION(:), POINTER      :: atomic_kind_set
       TYPE(cell_type), POINTER                           :: cell
       TYPE(cp_logger_type), POINTER                      :: logger
       TYPE(dft_control_type), POINTER                    :: dft_control
       TYPE(hfx_basis_type), DIMENSION(:), POINTER        :: basis_parameter
+      TYPE(hfx_libheric_acc_device), ALLOCATABLE, &
+         DIMENSION(:)                                    :: acc_devices
+      TYPE(hfx_libheric_acc_kind), ALLOCATABLE, &
+         DIMENSION(:)                                    :: acc_kinds
+      TYPE(hfx_libheric_accelerator_context), &
+         ALLOCATABLE, DIMENSION(:)                       :: ctx_handles
       TYPE(hfx_libheric_atom_pair_list_type), &
          ALLOCATABLE, DIMENSION(:, :)                    :: atom_pairs
       TYPE(hfx_libheric_basis_type), DIMENSION(:, :), &
          ALLOCATABLE                                     :: basis_parameter_l
       TYPE(hfx_libheric_cell_type), DIMENSION(:), &
          ALLOCATABLE                                     :: sorted_cells
+      TYPE(mp_win_type)                                  :: next_quartet_idx_win
       TYPE(particle_type), DIMENSION(:), POINTER         :: particle_set
 
       CALL timeset(routineN, handle)
@@ -3223,6 +3242,56 @@ CONTAINS
       IF (.NOT. x_data%general_parameter%treat_lsd_in_core .AND. my_nspins == 2) THEN
          DEALLOCATE (full_density_beta, x_data%full_ks_beta)
       END IF
+
+      ! Search for CPU accelerator is implicit
+      ALLOCATE (acc_kinds(0))
+      CALL hfx_libheric_query_accelerator_devices(acc_kinds, acc_devices)
+      iw = cp_print_key_unit_nr(logger, hfx_section, "HF_INFO", extension=".scfLog")
+      IF (iw > 0) THEN
+         WRITE (iw, "(T3,A,I2,A)") "HFX_LIBHERIC_INFO| Discovered ", SIZE(acc_devices), " acc_devices"
+         DO i = 1, SIZE(acc_devices)
+            WRITE (iw, "(T3,12A,I3,2A)") "HFX_LIBHERIC_INFO|", &
+               " -> DEVICE @ ", TRIM(acc_devices(i)%bdf), &
+               " of kind (", TRIM(acc_devices(i)%kind%name), &
+               ", ", TRIM(acc_devices(i)%kind%type), &
+               ", ", TRIM(acc_devices(i)%kind%library), &
+               ") -- ", TRIM(acc_devices(i)%name), &
+               " on ", acc_devices(i)%num_cores, &
+               "x ", TRIM(acc_devices(i)%cpu_name)
+         END DO
+         CALL m_flush(iw)
+      END IF
+      CALL cp_print_key_finished_output(iw, logger, hfx_section, "HF_INFO")
+
+      CALL hfx_libheric_create_accelerator_contexts(max_set, nkind, l_max, basis_parameter_l, &
+                                                    cell%hmat, acc_devices(1), particle_set, &
+                                                    INT(128*(1024**2), int_8), .FALSE., ctx_handles)
+
+      !! First num_pe quartet_classes are assigned round-robin to ranks
+      !! The remaining quartet classes are obtained first-come-first-serve using the MPI-window
+      ALLOCATE (next_quartet_idx(1), source=(para_env%num_pe + 1))
+      ALLOCATE (next_quartet_buf(1))
+      CALL next_quartet_idx_win%create(next_quartet_buf(:), para_env%mp_comm_type)
+      IF (para_env%is_source()) THEN
+         CALL next_quartet_idx_win%lock_exc(para_env%source)
+         CALL next_quartet_idx_win%put(next_quartet_idx, para_env%source, len=1)
+         CALL next_quartet_idx_win%flush(para_env%source)
+         CALL next_quartet_idx_win%unlock(para_env%source)
+      END IF
+      CALL para_env%sync()
+
+      n_quartet_classes = (l_max + 1)**4
+      n_classes_on_rank = 0
+      quartet_class_idx = para_env%mepos + 1
+      ALLOCATE (n_quartets(n_quartet_classes), source=0_int_8)
+      ALLOCATE (timings(n_quartet_classes), source=0.0_dp)
+
+      CALL hfx_libheric_free_accelerator_contexts(ctx_handles, SIZE(ctx_handles))
+      CALL next_quartet_idx_win%free()
+
+      DEALLOCATE (acc_devices, acc_kinds, ctx_handles)
+      DEALLOCATE (n_quartets, timings)
+      DEALLOCATE (next_quartet_buf, next_quartet_idx)
 
       CALL hfx_libheric_free_atom_pair_lists(l_max, atom_pairs)
 
