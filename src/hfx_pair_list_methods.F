@@ -600,7 +600,7 @@ CONTAINS
                                  IF (screen_set_ij + coeffs_kind_max0 < log10_eps_schwarz) CYCLE
                                  set_idx = set_idx + 1
                                  IF (set_idx > set_size_estimate) THEN
-                                    new_size_estimate = 3*set_size_estimate/2
+                                    new_size_estimate = 3*set_size_estimate/2 + 1
                                     ALLOCATE (tmp_set_list(new_size_estimate))
                                     tmp_set_list(1:set_size_estimate) = atom_pairs_ll%set_list
                                     CALL move_alloc(tmp_set_list, atom_pairs_ll%set_list)
@@ -615,7 +615,7 @@ CONTAINS
                      IF (prev_set_idx == set_idx) CYCLE
                      atom_idx = atom_idx + 1
                      IF (atom_idx > atom_size_estimate) THEN
-                        new_size_estimate = 3*atom_size_estimate/2
+                        new_size_estimate = 3*atom_size_estimate/2 + 1
                         ALLOCATE (tmp_atom_list(new_size_estimate))
                         tmp_atom_list(1:atom_size_estimate) = atom_pairs_ll%atom_list
                         CALL move_alloc(tmp_atom_list, atom_pairs_ll%atom_list)
