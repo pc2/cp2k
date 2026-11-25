@@ -285,17 +285,30 @@ CONTAINS
 !> \brief ...
 !> \param ctx ...
 !> \param op_id ...
-!> \param op_param ...
+!> \param omega ...
+!> \param cutoff_radius ...
+!> \param scale_coulomb ...
+!> \param scale_longrange ...
+!> \param scale_gaussian ...
 ! **************************************************************************************************
-   SUBROUTINE hfx_libheric_set_potential_operator(ctx, op_id, op_param)
+   SUBROUTINE hfx_libheric_set_potential_operator(ctx, op_id, omega, cutoff_radius, scale_coulomb, &
+                                                  scale_longrange, scale_gaussian)
       TYPE(hfx_libheric_accelerator_context), &
          INTENT(INOUT)                                   :: ctx
       INTEGER, INTENT(IN)                                :: op_id
-      REAL(dp), INTENT(IN)                               :: op_param
+      REAL(dp), INTENT(IN)                               :: omega
+      REAL(dp), INTENT(IN)                               :: cutoff_radius
+      REAL(dp), INTENT(IN)                               :: scale_coulomb
+      REAL(dp), INTENT(IN)                               :: scale_longrange
+      REAL(dp), INTENT(IN)                               :: scale_gaussian
 
       MARK_USED(ctx)
       MARK_USED(op_id)
-      MARK_USED(op_param)
+      MARK_USED(omega)
+      MARK_USED(cutoff_radius)
+      MARK_USED(scale_coulomb)
+      MARK_USED(scale_longrange)
+      MARK_USED(scale_gaussian)
    END SUBROUTINE hfx_libheric_set_potential_operator
 
 ! **************************************************************************************************

@@ -50,13 +50,36 @@ MODULE hfx_energy_potential
                                       hfx_get_single_cache_element, &
                                       hfx_reset_cache_and_container
    USE hfx_contract_block, ONLY: contract_block
+   USE hfx_helpers, ONLY: hfx_libheric_idx_to_quartet_class, &
+                          hfx_qdump_finalize, &
+                          hfx_qdump_image, &
+                          hfx_qdump_member, &
+                          hfx_qdump_open, &
+                          hfx_qdump_probe_admit, &
+                          hfx_qdump_probe_visit, &
+                          hfx_qdump_record
    USE hfx_libheric_wrapper, ONLY: hfx_libheric_acc_device, &
                                    hfx_libheric_acc_kind, &
                                    hfx_libheric_accelerator_context, &
+                                   hfx_libheric_atom_quartet, &
                                    hfx_libheric_create_accelerator_contexts, &
+                                   hfx_libheric_finish_quartet_class, &
                                    hfx_libheric_free_accelerator_contexts, &
+                                   hfx_libheric_get_next_staged_atom_quartet, &
                                    hfx_libheric_initialize, &
-                                   hfx_libheric_query_accelerator_devices
+                                   hfx_libheric_is_functional, &
+                                   hfx_libheric_prefetch_cached_atom_quartet, &
+                                   hfx_libheric_query_accelerator_devices, &
+                                   hfx_libheric_set_atom_ids, &
+                                   hfx_libheric_set_B_offset, &
+                                   hfx_libheric_set_D_offset, &
+                                   hfx_libheric_set_exponent_ids, &
+                                   hfx_libheric_set_potential_operator, &
+                                   hfx_libheric_set_Q_offset, &
+                                   hfx_libheric_set_quartet_class, &
+                                   hfx_libheric_set_set_ids, &
+                                   hfx_libheric_set_shell_ids, &
+                                   hfx_libheric_submit_peri
    USE hfx_load_balance_methods, ONLY: collect_load_balance_info, &
                                        hfx_load_balance, &
                                        hfx_update_load_balance
@@ -65,7 +88,10 @@ MODULE hfx_energy_potential
                                     hfx_libheric_atom_pair_list_type, &
                                     hfx_libheric_atom_pair_type, &
                                     hfx_libheric_build_atom_pair_lists, &
-                                    hfx_libheric_free_atom_pair_lists
+                                    hfx_libheric_build_pgf_pair_list, &
+                                    hfx_libheric_free_atom_pair_lists, &
+                                    hfx_libheric_pgf_pair_list_type, &
+                                    hfx_libheric_pgf_pair_type
    USE hfx_screening_methods, ONLY: calc_pair_dist_radii, &
                                     calc_screening_functions, &
                                     update_pmax_mat
@@ -290,6 +316,11 @@ CONTAINS
       is_anti_symmetric = dbcsr_get_matrix_type(rho_ao(1, 1)%matrix) == dbcsr_type_antisymmetric
 
       iw = -1
+
+      ! DELETE-BEFORE-PULL-REQUEST: quartet recorder, opened here (outside the parallel region) and
+      ! frozen after the first call. Run the same deck with HFX_LIBRARY libint and with libheric and
+      ! one file per rank: merge the -pNNN files of each side before comparing.
+      CALL hfx_qdump_open("qdump-libint", para_env%mepos)
 
       IF (my_geo_change) THEN
          CALL m_memory(memsize_before)
@@ -1650,7 +1681,8 @@ CONTAINS
                                             sphi_c_ext_set, &
                                             sphi_d_ext_set, &
                                             ee_work2, ee_buffer1, ee_buffer2, ee_primitives_tmp, &
-                                            nimages, do_periodic)
+                                            nimages, do_periodic, &
+                                            [iatom, jatom, katom, latom, iset, jset, kset, lset])
 
                               nints = nsgfa(iset)*nsgfb(jset)*nsgfc(kset)*nsgfd(lset)
                               neris_total = neris_total + nints
@@ -2325,6 +2357,9 @@ CONTAINS
 !$OMP BARRIER
 !$OMP END PARALLEL
 
+      ! DELETE-BEFORE-PULL-REQUEST: freeze the quartet recorder after the first call.
+      CALL hfx_qdump_finalize()
+
       CALL timestop(handle)
    END SUBROUTINE integrate_four_center
 
@@ -2968,19 +3003,21 @@ CONTAINS
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'hfx_libheric_integrate_four_center'
 
-      INTEGER                                            :: handle, i, ikind, iw, l_max, max_npgf, &
-                                                            max_nsgf_total, max_nsgf_total_l, max_set, &
+      INTEGER                                            :: handle, i, i_thread, ikind, iw, l_max, &
+                                                            max_npgf, max_nsgf_total, &
+                                                            max_nsgf_total_l, max_set, &
                                                             max_set_global, max_shl, natom, nkind
       INTEGER                                            :: handle_getP, iatom, jatom, my_nspins, &
                                                             n_classes_on_rank, n_quartet_classes, &
                                                             quartet_class_idx
-      INTEGER(int_8)                                     :: curr_memory
+      INTEGER(int_8)                                     :: atom_ij_idx, curr_memory
       INTEGER(int_8), ALLOCATABLE, DIMENSION(:)          :: n_quartets
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: kind_of, max_set_l, next_quartet_buf, &
                                                             next_quartet_idx
       LOGICAL                                            :: do_periodic, do_p_screening
       LOGICAL                                            :: is_anti_symmetric, my_geo_change
-      REAL(dp)                                           :: eps_schwarz, fac, log10_eps_schwarz
+      REAL(dp)                                           :: eps_schwarz, fac, log10_eps_schwarz, &
+                                                            t_start, t_stop
       REAL(dp), ALLOCATABLE, DIMENSION(:)                :: timings
       REAL(dp), DIMENSION(:, :), POINTER                 :: full_density_alpha, full_density_beta
       TYPE(atomic_kind_type), DIMENSION(:), POINTER      :: atomic_kind_set
@@ -3107,7 +3144,7 @@ CONTAINS
       END IF
 
       BLOCK
-         INTEGER :: nthreads, i_thread
+         INTEGER :: nthreads
          nthreads = 1
          i_thread = 0
          IF (.NOT. x_data%screen_funct_is_initialized) THEN
@@ -3236,8 +3273,9 @@ CONTAINS
          fac = 1.0_dp*x_data%general_parameter%fraction
       END IF
 
-      !! Clean up: nothing consumes the densities or the K buffer until the submission loops land, so
-      !! they are released here, as hfx_libheric_free_atom_pair_lists does for the pair lists.
+      !! Clean up: nothing consumes the densities or the K buffer until the integrals libheric returns
+      !! are contracted with them, so they are released here, as hfx_libheric_free_atom_pair_lists does
+      !! for the pair lists.
       DEALLOCATE (full_density_alpha, x_data%full_ks_alpha)
       IF (.NOT. x_data%general_parameter%treat_lsd_in_core .AND. my_nspins == 2) THEN
          DEALLOCATE (full_density_beta, x_data%full_ks_beta)
@@ -3286,6 +3324,230 @@ CONTAINS
       ALLOCATE (n_quartets(n_quartet_classes), source=0_int_8)
       ALLOCATE (timings(n_quartet_classes), source=0.0_dp)
 
+      ! DELETE-BEFORE-PULL-REQUEST: quartet recorder, the libheric side of the comparison against
+      ! qdump-libint-pNNN.txt. Opened outside the parallel region, frozen after the first call.
+      CALL hfx_qdump_open("qdump-libheric", para_env%mepos)
+
+      !$OMP PARALLEL DEFAULT(NONE) &
+      !$OMP SHARED(atom_ij_idx, atom_pairs, sorted_cells, cell, basis_parameter_l, n_quartet_classes, l_max, &
+      !$OMP        log10_eps_schwarz, max_npgf, nkind, para_env, ctx_handles, x_data, t_start, t_stop, timings, &
+      !$OMP        n_quartets, next_quartet_idx_win, next_quartet_idx, quartet_class_idx, n_classes_on_rank, &
+      !$OMP        hfx_section, logger) &
+      !$OMP PRIVATE(i_thread)
+      i_thread = omp_get_thread_num() ! Before the BLOCK statement to circumvent bug in GCC 13.2:
+      ! https://gcc.gnu.org/bugzilla/show_bug.cgi?id=114373
+      parallel_compute: BLOCK
+         INTEGER                                :: iatom, jatom, katom, latom, &
+                                                   ikind, jkind, kkind, lkind, iw, kind_kind_idx, &
+                                                   la, lb, lc, ld, swap_id
+         INTEGER                                :: quartet_class(4)
+         INTEGER(int_8)                         :: local_atom_ij_idx, atom_kl_idx, n_quartets_local
+         LOGICAL                                :: do_p_screening
+         REAL(dp)                               :: pmax_atom, screen_kind_ij, screen_kind_kl, rab2, &
+                                                   rcd2
+         REAL(dp), DIMENSION(:, :), POINTER     :: ptr_p_1, ptr_p_2, ptr_p_3, ptr_p_4
+         TYPE(hfx_libheric_accelerator_context) :: local_ctx
+         TYPE(hfx_libheric_atom_pair_type)      :: atom_pair_ij, atom_pair_kl
+         TYPE(hfx_libheric_atom_quartet)        :: atom_quartet
+         TYPE(hfx_libheric_pgf_pair_list_type)  :: P_list, Q_list
+
+         local_ctx = ctx_handles(i_thread + 1)
+         do_p_screening = x_data%screening_parameter%do_initial_p_screening
+
+         ALLOCATE (P_list%pair_list(max_npgf**2))
+         ALLOCATE (Q_list%pair_list(max_npgf**2))
+
+         CALL hfx_libheric_set_potential_operator(local_ctx, x_data%potential_parameter%potential_type, &
+                                                  x_data%potential_parameter%omega, &
+                                                  x_data%potential_parameter%cutoff_radius, &
+                                                  x_data%potential_parameter%scale_coulomb, &
+                                                  x_data%potential_parameter%scale_longrange, &
+                                                  x_data%potential_parameter%scale_gaussian)
+
+         DO WHILE (quartet_class_idx <= n_quartet_classes)
+            !$OMP MASTER
+            t_start = m_walltime()
+            n_classes_on_rank = n_classes_on_rank + 1
+            !$OMP END MASTER
+            n_quartets_local = 0
+            quartet_class = hfx_libheric_idx_to_quartet_class(quartet_class_idx, l_max)
+            la = quartet_class(1)
+            lb = quartet_class(2)
+            lc = quartet_class(3)
+            ld = quartet_class(4)
+            !$OMP MASTER
+            iw = cp_print_key_unit_nr(logger, hfx_section, "HF_INFO", extension=".scfLog")
+            IF (iw > 0) THEN
+               WRITE (iw, "(T3,A,I3,2(A,I1,I1),A)") "HFX_LIBHERIC_INFO| Rank", para_env%mepos, &
+                  " -- computing (", la, lb, "|", lc, ld, ")"
+               CALL m_flush(iw)
+            END IF
+            CALL cp_print_key_finished_output(iw, logger, hfx_section, "HF_INFO")
+            !$OMP END MASTER
+            CALL hfx_libheric_set_quartet_class(local_ctx, la, lb, lc, ld)
+            IF (.NOT. hfx_libheric_is_functional(local_ctx)) CPABORT("ACC not functional")
+            !$OMP MASTER
+            atom_ij_idx = 1
+            !$OMP END MASTER
+            !$OMP BARRIER
+            atom_pair_loop: DO WHILE (.TRUE.)
+               !$OMP CRITICAL
+               local_atom_ij_idx = atom_ij_idx
+               atom_ij_idx = atom_ij_idx + 1
+               !$OMP END CRITICAL
+               IF (local_atom_ij_idx > atom_pairs(lb, la)%atom_list_size) EXIT atom_pair_loop
+               atom_pair_ij = atom_pairs(lb, la)%atom_list(local_atom_ij_idx)
+               iatom = atom_pair_ij%atom1%atom_idx
+               ikind = atom_pair_ij%atom1%kind_idx
+               jatom = atom_pair_ij%atom2%atom_idx
+               jkind = atom_pair_ij%atom2%kind_idx
+               rab2 = atom_pair_ij%dist2
+               DO atom_kl_idx = 1, atom_pairs(ld, lc)%atom_list_size
+                  atom_pair_kl = atom_pairs(ld, lc)%atom_list(atom_kl_idx)
+                  katom = atom_pair_kl%atom1%atom_idx
+                  kkind = atom_pair_kl%atom1%kind_idx
+                  latom = atom_pair_kl%atom2%atom_idx
+                  lkind = atom_pair_kl%atom2%kind_idx
+                  rcd2 = atom_pair_kl%dist2
+                  IF (.NOT. (katom + latom <= iatom + jatom)) CYCLE
+                  IF (((iatom + jatom) == (katom + latom)) .AND. (katom < iatom)) CYCLE
+
+                  IF (do_p_screening) THEN
+                     pmax_atom = MAX(x_data%pmax_atom(katom, iatom), &
+                                     x_data%pmax_atom(latom, jatom), &
+                                     x_data%pmax_atom(latom, iatom), &
+                                     x_data%pmax_atom(katom, jatom))
+                  ELSE
+                     pmax_atom = 0.0_dp
+                  END IF
+
+                  screen_kind_ij = x_data%screen_funct_coeffs_kind(jkind, ikind)%x(1)*rab2 + &
+                                   x_data%screen_funct_coeffs_kind(jkind, ikind)%x(2)
+                  screen_kind_kl = x_data%screen_funct_coeffs_kind(lkind, kkind)%x(1)*rcd2 + &
+                                   x_data%screen_funct_coeffs_kind(lkind, kkind)%x(2)
+                  IF (screen_kind_ij + screen_kind_kl + pmax_atom < log10_eps_schwarz) CYCLE
+
+                  !! we want to be consistent with the KS matrix. If none of the atomic indices
+                  !! is associated cycle
+                  IF (.NOT. (x_data%is_assoc_atomic_block(latom, iatom) >= 1 .AND. &
+                             x_data%is_assoc_atomic_block(katom, iatom) >= 1 .AND. &
+                             x_data%is_assoc_atomic_block(katom, jatom) >= 1 .AND. &
+                             x_data%is_assoc_atomic_block(latom, jatom) >= 1)) CYCLE
+
+                  IF (do_p_screening) THEN
+                     swap_id = 0
+                     kind_kind_idx = INT(get_1D_idx(kkind, ikind, INT(nkind, int_8)))
+                     IF (ikind >= kkind) THEN
+                        ptr_p_1 => x_data%initial_p(kind_kind_idx)%p_kind(:, :, &
+                                                                          x_data%map_atom_to_kind_atom(katom), &
+                                                                          x_data%map_atom_to_kind_atom(iatom))
+                     ELSE
+                        ptr_p_1 => x_data%initial_p(kind_kind_idx)%p_kind(:, :, &
+                                                                          x_data%map_atom_to_kind_atom(iatom), &
+                                                                          x_data%map_atom_to_kind_atom(katom))
+                        swap_id = swap_id + 1
+                     END IF
+                     kind_kind_idx = INT(get_1D_idx(lkind, jkind, INT(nkind, int_8)))
+                     IF (jkind >= lkind) THEN
+                        ptr_p_2 => x_data%initial_p(kind_kind_idx)%p_kind(:, :, &
+                                                                          x_data%map_atom_to_kind_atom(latom), &
+                                                                          x_data%map_atom_to_kind_atom(jatom))
+                     ELSE
+                        ptr_p_2 => x_data%initial_p(kind_kind_idx)%p_kind(:, :, &
+                                                                          x_data%map_atom_to_kind_atom(jatom), &
+                                                                          x_data%map_atom_to_kind_atom(latom))
+                        swap_id = swap_id + 2
+                     END IF
+                     kind_kind_idx = INT(get_1D_idx(lkind, ikind, INT(nkind, int_8)))
+                     IF (ikind >= lkind) THEN
+                        ptr_p_3 => x_data%initial_p(kind_kind_idx)%p_kind(:, :, &
+                                                                          x_data%map_atom_to_kind_atom(latom), &
+                                                                          x_data%map_atom_to_kind_atom(iatom))
+                     ELSE
+                        ptr_p_3 => x_data%initial_p(kind_kind_idx)%p_kind(:, :, &
+                                                                          x_data%map_atom_to_kind_atom(iatom), &
+                                                                          x_data%map_atom_to_kind_atom(latom))
+                        swap_id = swap_id + 4
+                     END IF
+                     kind_kind_idx = INT(get_1D_idx(kkind, jkind, INT(nkind, int_8)))
+                     IF (jkind >= kkind) THEN
+                        ptr_p_4 => x_data%initial_p(kind_kind_idx)%p_kind(:, :, &
+                                                                          x_data%map_atom_to_kind_atom(katom), &
+                                                                          x_data%map_atom_to_kind_atom(jatom))
+                     ELSE
+                        ptr_p_4 => x_data%initial_p(kind_kind_idx)%p_kind(:, :, &
+                                                                          x_data%map_atom_to_kind_atom(jatom), &
+                                                                          x_data%map_atom_to_kind_atom(katom))
+                        swap_id = swap_id + 8
+                     END IF
+                  END IF
+
+                  ASSOCIATE (bas_lai => basis_parameter_l(ikind, la), &
+                             bas_lbj => basis_parameter_l(jkind, lb), &
+                             bas_lck => basis_parameter_l(kkind, lc), &
+                             bas_ldl => basis_parameter_l(lkind, ld))
+                     IF (.NOT. hfx_libheric_prefetch_cached_atom_quartet( &
+                        local_ctx, iatom - 1, jatom - 1, katom - 1, latom - 1)) THEN
+                        CALL hfx_libheric_set_atom_ids(local_ctx, iatom - 1, jatom - 1, katom - 1, latom - 1)
+                        CALL hfx_libheric_submit_shellset_quartets(local_ctx, x_data, atom_pairs(lb, la), atom_pairs(ld, lc), &
+                                                                   atom_pair_ij, atom_pair_kl, bas_lai, bas_lbj, bas_lck, &
+                                                                   bas_ldl, ptr_p_1, ptr_p_2, ptr_p_3, ptr_p_4, swap_id, &
+                                                                   screen_kind_kl, pmax_atom, log10_eps_schwarz, &
+                                                                   do_p_screening, sorted_cells, cell, P_list, Q_list, &
+                                                                   n_quartets_local)
+                     END IF
+                  END ASSOCIATE
+                  DO WHILE (hfx_libheric_get_next_staged_atom_quartet(local_ctx, atom_quartet))
+                  END DO
+               END DO
+
+            END DO atom_pair_loop
+            !$OMP BARRIER
+            CALL hfx_libheric_finish_quartet_class(local_ctx)
+            DO WHILE (hfx_libheric_get_next_staged_atom_quartet(local_ctx, atom_quartet))
+            END DO
+            !$OMP ATOMIC
+            n_quartets(quartet_class_idx) = n_quartets(quartet_class_idx) + n_quartets_local
+            !$OMP BARRIER
+            !$OMP MASTER
+            t_stop = m_walltime()
+            timings(quartet_class_idx) = t_stop - t_start
+            iw = cp_print_key_unit_nr(logger, hfx_section, "HF_INFO", extension=".scfLog")
+            IF (iw > 0) THEN
+               WRITE (UNIT=iw, FMT="(T3,A,I3,2(A,I1,I1),A,T60,A,I15,T85,A,F8.3)") &
+                  "HFX_LIBHERIC_INFO| Rank", para_env%mepos, " computed (", la, lb, "|", lc, ld, ")", &
+                  "quartets:", n_quartets(quartet_class_idx), "time [s]:", timings(quartet_class_idx)
+               CALL m_flush(iw)
+            END IF
+            CALL cp_print_key_finished_output(iw, logger, hfx_section, "HF_INFO")
+            CALL next_quartet_idx_win%lock_exc(para_env%source)
+            CALL next_quartet_idx_win%get(next_quartet_idx, para_env%source, len=1)
+            CALL next_quartet_idx_win%flush(para_env%source)
+            quartet_class_idx = next_quartet_idx(1)
+            next_quartet_idx(1) = next_quartet_idx(1) + 1
+            CALL next_quartet_idx_win%put(next_quartet_idx, para_env%source, len=1)
+            CALL next_quartet_idx_win%flush(para_env%source)
+            CALL next_quartet_idx_win%unlock(para_env%source)
+            !$OMP END MASTER
+            !$OMP BARRIER
+         END DO
+
+         DEALLOCATE (P_list%pair_list, Q_list%pair_list)
+      END BLOCK parallel_compute
+      !$OMP END PARALLEL
+
+      ! DELETE-BEFORE-PULL-REQUEST: freeze the quartet recorder, so that the dump holds the first call
+      ! of this backend and nothing else, which is also what the freeze on the libint side is for.
+      CALL hfx_qdump_finalize()
+
+      iw = cp_print_key_unit_nr(logger, hfx_section, "HF_INFO", extension=".scfLog")
+      IF (iw > 0) THEN
+         WRITE (UNIT=iw, FMT="((T3,A,T60,I21),/)") &
+            "HFX_LIBHERIC_INFO| Quartet classes computed on this rank:", n_classes_on_rank
+         CALL m_flush(iw)
+      END IF
+      CALL cp_print_key_finished_output(iw, logger, hfx_section, "HF_INFO")
+
       CALL hfx_libheric_free_accelerator_contexts(ctx_handles, SIZE(ctx_handles))
       CALL next_quartet_idx_win%free()
 
@@ -3314,10 +3576,252 @@ CONTAINS
 
       CALL timestop(handle)
 
-      CPABORT("HFX_LIBRARY libheric is not yet implemented")
       MARK_USED(distribute_fock_matrix)
 
    END SUBROUTINE hfx_libheric_integrate_four_center
+
+! **************************************************************************************************
+!> \brief iterate through all shellset quartets for given atom quartet and submit all non-screened
+!>        quartets to libheric
+!> \param ctx - libheric accelerator context
+!> \param x_data - data related HFX
+!> \param atom_pairs_bra/ket - holds the set-pair list for atom_pair_ij/kl
+!> \param atom_pair_ij/kl - info about atoms (iatom,jatom|katom,latom)
+!> \param bas_lai/lbj/lck/ldl - basis sets of (iatom,la), (jatom,lb), (katom,lc) and (latom,ld)
+!> \param ptr_p_1..4 - Pointers to atomic density matrices
+!> \param swap_id - Defines how the matrices are accessed
+!> \param pmax_atom - log10 bound of largest pmax_atom value for atom pairs ac/ad/bc/bd
+!> \param log10_eps_schwarz - screening threshold
+!> \param do_p_screening - ...
+!> \param sorted_cells - hfx_libheric_cells sorted by distance to origin
+!> \param cell - needed for pbc calculation
+!> \param P/Q_list - pgf_pair_lists, have to be allocated beforehand
+!> \param n_quartets - submitted quartet counter
+!> \par History
+!>      09.2026 created [Johannes Menzel]
+!> \author Johannes Menzel
+! **************************************************************************************************
+   SUBROUTINE hfx_libheric_submit_shellset_quartets(ctx, x_data, atom_pairs_bra, atom_pairs_ket, atom_pair_ij, atom_pair_kl, &
+                                                    bas_lai, bas_lbj, bas_lck, bas_ldl, &
+                                                    ptr_p_1, ptr_p_2, ptr_p_3, ptr_p_4, swap_id, &
+                                                    screen_kind_kl, pmax_atom, log10_eps_schwarz, do_p_screening, &
+                                                    sorted_cells, cell, P_list, Q_list, n_quartets)
+      TYPE(hfx_libheric_accelerator_context)               :: ctx
+      TYPE(hfx_type), POINTER, INTENT(IN)                  :: x_data
+      TYPE(hfx_libheric_atom_pair_list_type), INTENT(IN)   :: atom_pairs_bra, atom_pairs_ket
+      TYPE(hfx_libheric_atom_pair_type), INTENT(IN)        :: atom_pair_ij, atom_pair_kl
+      TYPE(hfx_libheric_basis_type), INTENT(IN)            :: bas_lai, bas_lbj, bas_lck, bas_ldl
+      REAL(dp), DIMENSION(:, :), POINTER                   :: ptr_p_1, ptr_p_2, ptr_p_3, ptr_p_4
+      REAL(dp), INTENT(IN)                                 :: screen_kind_kl, pmax_atom, log10_eps_schwarz
+      INTEGER, INTENT(IN)                                  :: swap_id
+      LOGICAL, INTENT(IN)                                  :: do_p_screening
+      TYPE(hfx_libheric_cell_type), &
+         DIMENSION(:), INTENT(IN)                          :: sorted_cells
+      TYPE(cell_type), POINTER, INTENT(IN)                 :: cell
+      TYPE(hfx_libheric_pgf_pair_list_type), INTENT(INOUT) :: P_list, Q_list
+      INTEGER(int_8), INTENT(INOUT)                        :: n_quartets
+
+      INTEGER                                              :: iset, jset, kset, lset, &
+                                                              ishl, jshl, kshl, lshl
+      INTEGER(int_8)                                       :: ij_set, kl_set
+      INTEGER                                              :: B_off_idx, D_off_idx, Q_off_idx, P_idx, Q_idx
+      REAL(dp)                                             :: ra(3), rb(3), rab2, rbb(3), rabb2, &
+                                                              rc(3), rd(3), rcd2, rdd(3), rcdd2, &
+                                                              P(3), Q(3), QQ(3), QQQ(3), PQ(3), &
+                                                              rpq2, R_P, R_Q, R_c, PQ_R_c_dist2, &
+                                                              temp(3), shift(3)
+      INTEGER                                              :: B_base_off(3), D_base_off(3), Q_base_off(3), &
+                                                              B_off(3), D_off(3), Q_off(3)
+      LOGICAL                                              :: has_cutoff
+      REAL(dp)                                             :: outer_set_ij_bound, outer_set_kl_bound, &
+                                                              set_ij_bound, set_kl_bound, &
+                                                              max_ij_bound, max_kl_bound, &
+                                                              pgf_ij_bound, pgf_kl_bound, &
+                                                              log10_pmax_entry, pmax_entry
+      TYPE(hfx_libheric_pgf_pair_type)                     :: P_elem, Q_elem
+      ! DELETE-BEFORE-PULL-REQUEST: quartet recorder, see hfx_helpers.F
+      INTEGER(KIND=int_8)                                  :: qd_count, qd_fp, qd_pgsum
+      INTEGER(KIND=int_8), DIMENSION(2)                    :: qd_img
+      TYPE(hfx_screen_coeff_type), DIMENSION(:, :), &
+         POINTER                                           :: model_pgf, model_R_pgf
+      ASSOCIATE (ikind => atom_pair_ij%atom1%kind_idx, jkind => atom_pair_ij%atom2%kind_idx, &
+                 kkind => atom_pair_kl%atom1%kind_idx, lkind => atom_pair_kl%atom2%kind_idx)
+         ASSOCIATE (screen_coeffs_pgf => x_data%screen_funct_coeffs_pgf, &
+                    radii_pgf => x_data%pair_dist_radii_pgf, &
+                    coeffs_set_ij => x_data%screen_funct_coeffs_set(:, :, jkind, ikind), &
+                    coeffs_set_kl => x_data%screen_funct_coeffs_set(:, :, lkind, kkind))
+
+            ra = atom_pair_ij%atom1%R
+            rb = atom_pair_ij%atom2%R
+            rab2 = atom_pair_ij%dist2
+            B_base_off = atom_pair_ij%atom2_off
+
+            rc = atom_pair_kl%atom1%R
+            rd = atom_pair_kl%atom2%R
+            rcd2 = atom_pair_kl%dist2
+            D_base_off = atom_pair_kl%atom2_off
+
+            PQ_R_c_dist2 = HUGE(PQ_R_c_dist2)
+            has_cutoff = .FALSE.
+            IF (x_data%potential_parameter%potential_type == do_potential_truncated .OR. &
+                x_data%potential_parameter%potential_type == do_potential_short .OR. &
+                x_data%potential_parameter%potential_type == do_potential_mix_cl_trunc) THEN
+               R_c = x_data%potential_parameter%cutoff_radius
+               has_cutoff = .TRUE.
+            END IF
+
+            DO ij_set = atom_pair_ij%set_bounds(1), atom_pair_ij%set_bounds(2)
+               iset = atom_pairs_bra%set_list(ij_set)%set1
+               jset = atom_pairs_bra%set_list(ij_set)%set2
+               ASSOCIATE (isetg => bas_lai%global_set(iset), jsetg => bas_lbj%global_set(jset))
+                  outer_set_ij_bound = coeffs_set_ij(jsetg, isetg)%x(1)*rab2 + coeffs_set_ij(jsetg, isetg)%x(2)
+
+                  IF (outer_set_ij_bound + screen_kind_kl + pmax_atom < log10_eps_schwarz) CYCLE
+                  model_pgf => screen_coeffs_pgf(:, :, jsetg, isetg, jkind, ikind)
+                  model_R_pgf => radii_pgf(:, :, jsetg, isetg, jkind, ikind)
+                  CALL hfx_libheric_build_pgf_pair_list(atom_pair_ij, bas_lai, bas_lbj, iset, jset, &
+                                                        model_pgf, model_R_pgf, &
+                                                        screen_kind_kl, pmax_atom, log10_eps_schwarz, P_list)
+                  IF (P_list%size == 0) CYCLE
+
+                  DO kl_set = atom_pair_kl%set_bounds(1), atom_pair_kl%set_bounds(2)
+                     kset = atom_pairs_ket%set_list(kl_set)%set1
+                     lset = atom_pairs_ket%set_list(kl_set)%set2
+                     ASSOCIATE (ksetg => bas_lck%global_set(kset), lsetg => bas_ldl%global_set(lset))
+                        ! DELETE-BEFORE-PULL-REQUEST: quartet recorder, per set quadruple.
+                        qd_count = 0_int_8
+                        qd_fp = 0_int_8
+                        qd_pgsum = 0_int_8
+                        qd_img = 0_int_8
+                        outer_set_kl_bound = coeffs_set_kl(lsetg, ksetg)%x(1)*rcd2 + coeffs_set_kl(lsetg, ksetg)%x(2)
+                        IF (outer_set_ij_bound + outer_set_kl_bound + pmax_atom < log10_eps_schwarz) CYCLE
+                        IF (do_p_screening) THEN
+                           CALL get_pmax_val(ptr_p_1, ptr_p_2, ptr_p_3, ptr_p_4, isetg, jsetg, ksetg, lsetg, &
+                                             log10_pmax_entry, swap_id)
+                        ELSE
+                           log10_pmax_entry = 0.0_dp
+                        END IF
+                        IF (outer_set_ij_bound + outer_set_kl_bound + log10_pmax_entry < log10_eps_schwarz) CYCLE
+                        pmax_entry = 10**log10_pmax_entry
+                        model_pgf => screen_coeffs_pgf(:, :, lsetg, ksetg, lkind, kkind)
+                        model_R_pgf => radii_pgf(:, :, lsetg, ksetg, lkind, kkind)
+                        CALL hfx_libheric_build_pgf_pair_list(atom_pair_kl, bas_lck, bas_ldl, kset, lset, &
+                                                              model_pgf, model_R_pgf, &
+                                                              outer_set_ij_bound, log10_pmax_entry, log10_eps_schwarz, Q_list)
+                        IF (Q_list%size == 0) CYCLE
+                        CALL hfx_libheric_set_set_ids(ctx, iset - 1, jset - 1, kset - 1, lset - 1, pmax_entry)
+
+                        DO ishl = 1, bas_lai%nshell(iset)
+                        DO jshl = 1, bas_lbj%nshell(jset)
+                        DO kshl = 1, bas_lck%nshell(kset)
+                        DO lshl = 1, bas_ldl%nshell(lset)
+                           CALL hfx_libheric_set_shell_ids(ctx, ishl - 1, jshl - 1, kshl - 1, lshl - 1)
+                           DO B_off_idx = 1, SIZE(sorted_cells)
+                              max_ij_bound = coeffs_set_ij(jsetg, isetg)%x(1)*sorted_cells(B_off_idx)%dist2 + &
+                                             coeffs_set_ij(jsetg, isetg)%x(2)
+                              IF (max_ij_bound + outer_set_kl_bound + log10_pmax_entry < log10_eps_schwarz) EXIT
+                              rbb = rb + sorted_cells(B_off_idx)%cell_r
+                              rabb2 = (ra(1) - rbb(1))**2 + (ra(2) - rbb(2))**2 + (ra(3) - rbb(3))**2
+                              set_ij_bound = coeffs_set_ij(jsetg, isetg)%x(1)*rabb2 + coeffs_set_ij(jsetg, isetg)%x(2)
+                              IF (set_ij_bound + outer_set_kl_bound + log10_pmax_entry < log10_eps_schwarz) CYCLE
+                              B_off = B_base_off + sorted_cells(B_off_idx)%cell
+                              CALL hfx_libheric_set_B_offset(ctx, B_off(1), B_off(2), B_off(3))
+                              DO D_off_idx = 1, SIZE(sorted_cells)
+                                 max_kl_bound = coeffs_set_kl(lsetg, ksetg)%x(1)*sorted_cells(D_off_idx)%dist2 + &
+                                                coeffs_set_kl(lsetg, ksetg)%x(2)
+                                 IF (set_ij_bound + max_kl_bound + log10_pmax_entry < log10_eps_schwarz) EXIT
+                                 rdd = rd + sorted_cells(D_off_idx)%cell_r
+                                 rcdd2 = (rc(1) - rdd(1))**2 + (rc(2) - rdd(2))**2 + (rc(3) - rdd(3))**2
+                                 set_kl_bound = coeffs_set_kl(lsetg, ksetg)%x(1)*rcdd2 + coeffs_set_kl(lsetg, ksetg)%x(2)
+                                 IF (set_ij_bound + set_kl_bound + log10_pmax_entry < log10_eps_schwarz) CYCLE
+                                 D_off = D_base_off + sorted_cells(D_off_idx)%cell
+                                 CALL hfx_libheric_set_D_offset(ctx, D_off(1), D_off(2), D_off(3))
+                                 DO P_idx = 1, P_list%size
+                                    P_elem = P_list%pair_list(P_idx)
+                                    pgf_ij_bound = P_elem%pgf_model%x(1)*rabb2 + P_elem%pgf_model%x(2)
+                                    IF (pgf_ij_bound + set_kl_bound + log10_pmax_entry < log10_eps_schwarz) CYCLE
+                                    P = (P_elem%zet1*ra + P_elem%zet2*rbb)*P_elem%oozet12
+                                    R_P = MAX(0.0_dp, P_elem%R_model%x(1)*rabb2 + P_elem%R_model%x(2))
+                                    DO Q_idx = 1, Q_list%size
+                                       Q_elem = Q_list%pair_list(Q_idx)
+                                       pgf_kl_bound = Q_elem%pgf_model%x(1)*rcdd2 + Q_elem%pgf_model%x(2)
+                                       IF (pgf_ij_bound + pgf_kl_bound + log10_pmax_entry < log10_eps_schwarz) CYCLE
+                                       Q = (Q_elem%zet1*rc + Q_elem%zet2*rdd)*Q_elem%oozet12
+                                       R_Q = MAX(0.0_dp, Q_elem%R_model%x(1)*rcdd2 + Q_elem%R_model%x(2))
+                                       IF (x_data%periodic_parameter%do_periodic) THEN
+                                          temp = P - Q
+                                          PQ = pbc(temp, cell)
+                                          shift = -PQ + temp
+                                          temp = MATMUL(cell%h_inv, shift)
+                                          Q_base_off = [NINT(temp(1)), NINT(temp(2)), NINT(temp(3))]
+                                       ELSE
+                                          PQ = P - Q
+                                          shift = 0.0
+                                          Q_base_off = 0
+                                       END IF
+                                       QQ = Q + shift
+                                       rpq2 = PQ(1)**2 + PQ(2)**2 + PQ(3)**2
+                                       IF (has_cutoff) PQ_R_c_dist2 = (R_P + R_Q + R_c)**2
+                                       IF (rpq2 > PQ_R_c_dist2) CYCLE
+                                       CALL hfx_libheric_set_exponent_ids(ctx, P_elem%pgf1 - 1, P_elem%pgf2 - 1, &
+                                                                               Q_elem%pgf1 - 1, Q_elem%pgf2 - 1)
+                                       DO Q_off_idx = 1, SIZE(sorted_cells)
+                                          IF (sorted_cells(Q_off_idx)%dist2 > PQ_R_c_dist2) EXIT
+                                          CALL hfx_qdump_probe_visit()
+                                          QQQ = QQ + sorted_cells(Q_off_idx)%cell_r!x_data%neighbor_cells(Q_off_idx)%cell_r
+                                          PQ = P - QQQ
+                                          rpq2 = PQ(1)**2 + PQ(2)**2 + PQ(3)**2
+                                          IF (rpq2 > PQ_R_c_dist2) CYCLE
+                                          Q_off = Q_base_off + sorted_cells(Q_off_idx)%cell
+                                          CALL hfx_libheric_set_Q_offset(ctx, Q_off(1), Q_off(2), Q_off(3))
+                                          CALL hfx_libheric_submit_peri(ctx)
+                                          n_quartets = n_quartets + 1
+                                          CALL hfx_qdump_probe_admit(sorted_cells(Q_off_idx)%dist2 > 0.0_dp)
+                                          ! DELETE-BEFORE-PULL-REQUEST: quartet recorder. One quartet
+                                          ! per image that survived the distance test, which is the
+                                          ! unit coulomb4 counts its nproducts in.
+                                          qd_count = qd_count + 1_int_8
+                                          qd_fp = qd_fp + hfx_qdump_member(P_elem%pgf1, P_elem%pgf2, &
+                                                                           Q_elem%pgf1, Q_elem%pgf2)
+                                          qd_pgsum = qd_pgsum + P_elem%pgf1 + P_elem%pgf2 + &
+                                                     Q_elem%pgf1 + Q_elem%pgf2
+                                          ! DELETE-BEFORE-PULL-REQUEST: which image this quartet is.
+                                          ! The CD pair is written the way four_center forms it - pbc
+                                          ! shift first, then the Q_off cell - because that is the one
+                                          ! order in which the two backends' positions mean the same.
+                                          IF (x_data%periodic_parameter%do_periodic) THEN
+                                             qd_img = qd_img + hfx_qdump_image( &
+                                                cell%h_inv, &
+                                                RESHAPE([ra, rbb, (rc + shift) + &
+                                                         sorted_cells(Q_off_idx)%cell_r, &
+                                                         (rdd + shift) + &
+                                                         sorted_cells(Q_off_idx)%cell_r], [3, 4]))
+                                          END IF
+                                       END DO
+                                    END DO
+                                 END DO
+                              END DO
+                           END DO
+                        END DO
+                        END DO
+                        END DO
+                        END DO
+                        ! DELETE-BEFORE-PULL-REQUEST: one record per atom quartet and set quadruple.
+                        ! The sets are written in the per-kind numbering the libint path uses, not the
+                        ! per-(kind, l) numbering this kernel enumerates in; the atoms carry their
+                        ! global particle-set indices, which is why the kinds are not recorded too.
+                        CALL hfx_qdump_record( &
+                           [atom_pair_ij%atom1%atom_idx, atom_pair_ij%atom2%atom_idx, &
+                            atom_pair_kl%atom1%atom_idx, atom_pair_kl%atom2%atom_idx], &
+                           [isetg, jsetg, ksetg, lsetg], count=qd_count, fp=qd_fp, &
+                           pgsum=qd_pgsum, img=qd_img)
+                     END ASSOCIATE
+                  END DO
+               END ASSOCIATE
+            END DO
+         END ASSOCIATE
+      END ASSOCIATE
+   END SUBROUTINE hfx_libheric_submit_shellset_quartets
 
 ! DELETE-BEFORE-PULL-REQUEST: test-only checker. Delete this routine together with its CALL in
 ! hfx_libheric_integrate_four_center; no production code calls it. Riding into
@@ -3336,8 +3840,8 @@ CONTAINS
 !>    trailing sphi column produced by the post-incremented sgf_ctr is reported, not judged.
 !>
 !> Prints one HFXBASISVERIFY line per call, one HFXBASISKIND line per kind, up to 8 HFXBASISFAIL
-!> lines. Never aborts - the caller still ends in CPABORT, so a checked run cannot be mistaken for a
-!> completed calculation.
+!> lines. Never aborts, so a failure shows up only as HFXBASISFAIL lines in the .scfLog: a checked run has
+!> to be read, it cannot be told apart from a clean one by its exit status.
 ! **************************************************************************************************
    SUBROUTINE hfx_libheric_verify_basis_tables(basis_parameter, basis_parameter_l, l_max, irep, ispin)
 
