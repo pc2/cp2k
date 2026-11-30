@@ -28,6 +28,7 @@ extern "C" {
 #include "../common/grid_constants.h"
 }
 
+#include "../../base/cp_assert.h"
 #include "../../offload/offload_library.h"
 #include "../../offload/offload_runtime.h"
 
@@ -91,7 +92,7 @@ public:
 #else
     hipMallocManaged((void **)&device_ptr_, sizeof(T) * allocated_size_);
 #endif
-    assert(device_ptr_ != nullptr);
+    cp_assert(device_ptr_ != nullptr);
   }
 
   gpu_vector(const size_t size__, void *ptr__) {
@@ -105,21 +106,21 @@ public:
   inline size_t size() const { return current_size_; }
 
   inline void copy_to_gpu(const T *data__) {
-    assert(device_ptr_ != nullptr);
-    assert(data__ != nullptr);
+    cp_assert(device_ptr_ != nullptr);
+    cp_assert(data__ != nullptr);
     offloadMemcpyHtoD(device_ptr_, data__, sizeof(T) * current_size_);
   }
 
   inline void copy_to_gpu(const T *data__, offloadStream_t &stream__) {
-    assert(device_ptr_ != nullptr);
-    assert(data__ != nullptr);
+    cp_assert(device_ptr_ != nullptr);
+    cp_assert(data__ != nullptr);
     offloadMemcpyAsyncHtoD(device_ptr_, data__, sizeof(T) * current_size_,
                            stream__);
   }
 
   inline void copy_associated_host_to_gpu(offloadStream_t &stream__) {
-    assert(device_ptr_ != nullptr);
-    assert(host_ptr_ != nullptr);
+    cp_assert(device_ptr_ != nullptr);
+    cp_assert(host_ptr_ != nullptr);
     // If the second assert fails it means that the object was created without
     // host buffer. It should not happen in the current scenario
 
@@ -128,15 +129,15 @@ public:
   }
 
   inline void copy_from_gpu(T *data__, offloadStream_t &stream__) {
-    assert(device_ptr_ != nullptr);
-    assert(data__ != nullptr);
+    cp_assert(device_ptr_ != nullptr);
+    cp_assert(data__ != nullptr);
     offloadMemcpyAsyncDtoH(data__, device_ptr_, sizeof(T) * current_size_,
                            stream__);
   }
 
   inline void copy_gpu_to_associated_host(offloadStream_t &stream__) {
-    assert(device_ptr_ != nullptr);
-    assert(host_ptr_ != nullptr);
+    cp_assert(device_ptr_ != nullptr);
+    cp_assert(host_ptr_ != nullptr);
     // If the second assert fails it means that the object was created without
     // host buffer. It should not happen in the current scenario
 
@@ -145,15 +146,15 @@ public:
   }
 
   inline void zero(offloadStream_t &stream__) {
-    assert(device_ptr_ != nullptr);
+    cp_assert(device_ptr_ != nullptr);
     // zero device grid buffers
     offloadMemsetAsync(device_ptr_, 0, sizeof(T) * current_size_, stream__);
   }
 
   inline void associate(void *host_ptr__, void *device_ptr__,
                         const size_t size__) {
-    assert(host_ptr__ != nullptr);
-    assert(device_ptr__ != nullptr);
+    cp_assert(host_ptr__ != nullptr);
+    cp_assert(device_ptr__ != nullptr);
     reset();
     internal_allocation_ = false;
     allocated_size_ = size__;
@@ -168,12 +169,12 @@ public:
   }
 
   inline void copy_to_gpu(const std::vector<T> &data__) {
-    assert(data__.size() == current_size_);
+    cp_assert(data__.size() == current_size_);
     // if it fails it means that the vector on the gpu does not have the right
     // size. two option then
     // - resize the gpu vector
     // - or the cpu vector and gpu vector are not representing the quantity.
-    assert(device_ptr_ != nullptr);
+    cp_assert(device_ptr_ != nullptr);
     offloadMemcpyHtoD(device_ptr_, data__.data(), sizeof(T) * data__.size());
   }
   inline void allocate_on_host() {
@@ -181,7 +182,7 @@ public:
       return; // resize keeps it in sync
     host_allocated_ = true;
     host_ptr_ = (T *)malloc(sizeof(T) * allocated_size_);
-    assert(host_ptr_ != nullptr);
+    cp_assert(host_ptr_ != nullptr);
   }
 
   inline void resize(const size_t new_size__) {
@@ -192,7 +193,7 @@ public:
       host_allocated_ = false;
     }
 
-    assert(new_size__ != 0);
+    cp_assert(new_size__ != 0);
     if (allocated_size_ < new_size__) {
       if (internal_allocation_ && device_ptr_ != nullptr) {
         offloadFree(device_ptr_);
@@ -212,7 +213,7 @@ public:
         allocate_on_host();
       }
     }
-    assert(device_ptr_ != nullptr);
+    cp_assert(device_ptr_ != nullptr);
     current_size_ = new_size__;
   }
 
@@ -285,7 +286,7 @@ public:
   ~grid_info() = default;
 
   inline void copy_to_gpu(const T *data, offloadStream_t &stream) {
-    assert(data != nullptr);
+    cp_assert(data != nullptr);
     grid_.copy_to_gpu(data, stream);
   }
 
@@ -348,7 +349,7 @@ public:
   }
 
   inline void copy_to_host(T *data__, offloadStream_t &stream) {
-    assert(data__ != nullptr);
+    cp_assert(data__ != nullptr);
     grid_.copy_from_gpu(data__, stream);
   }
 
@@ -358,8 +359,8 @@ public:
 
   inline void associate(void *host_ptr__, void *device_ptr__,
                         const size_t size__) {
-    assert(host_ptr__ != nullptr);
-    assert(device_ptr__ != nullptr);
+    cp_assert(host_ptr__ != nullptr);
+    cp_assert(device_ptr__ != nullptr);
     grid_.associate(host_ptr__, device_ptr__, size__);
   }
   inline bool is_distributed() { return is_distributed_; }
@@ -434,8 +435,6 @@ struct task_info {
   double rab2;
   double zeta, zetb, zetp, prefactor, off_diag_twice;
   double rab[3];
-  int lp_max{0};
-  size_t coef_offset{0};
   int la_max, lb_max, la_min, lb_min, first_coseta, first_cosetb, ncoseta,
       ncosetb, nsgfa, nsgfb, nsgf_seta, nsgf_setb, maxcoa, maxcob;
   int sgfa, sgfb, subblock_offset;
@@ -487,6 +486,7 @@ struct kernel_params {
   char lb_max_diff{0};
   enum grid_func func;
   kernel_buffers buffers_dev;
+  const size_t *coef_offsets{nullptr};
   double **sphi_dev{nullptr};
   int ntasks{0};
   int *task_sorted_by_blocks_dev{nullptr};
@@ -521,6 +521,9 @@ public:
   gpu_vector<int> block_offsets_dev;
   gpu_vector<int> cab_block_offset_dev;
   gpu_vector<double> coef_dev_;
+  gpu_vector<size_t> coef_offsets_dev_;
+  std::vector<int> task_lp_; // basis angular momentum la_max + lb_max per task
+  int coef_lp_diff_{-1};
   gpu_vector<double> cab_dev_;
   // largest basis set la_max / lb_max of the tasks of each block (-1 for an
   // empty block), used to size the cab workspace of each block
@@ -570,6 +573,8 @@ public:
         block_offsets_dev{std::move(other.block_offsets_dev)},
         cab_block_offset_dev{std::move(other.cab_block_offset_dev)},
         coef_dev_{std::move(other.coef_dev_)},
+        coef_offsets_dev_{std::move(other.coef_offsets_dev_)},
+        task_lp_{std::move(other.task_lp_)}, coef_lp_diff_{other.coef_lp_diff_},
         cab_dev_{std::move(other.cab_dev_)},
         block_la_max_{std::move(other.block_la_max_)},
         block_lb_max_{std::move(other.block_lb_max_)},
@@ -642,6 +647,9 @@ public:
       block_offsets_dev = std::move(other.block_offsets_dev);
       cab_block_offset_dev = std::move(other.cab_block_offset_dev);
       coef_dev_ = std::move(other.coef_dev_);
+      coef_offsets_dev_ = std::move(other.coef_offsets_dev_);
+      task_lp_ = std::move(other.task_lp_);
+      coef_lp_diff_ = other.coef_lp_diff_;
       cab_dev_ = std::move(other.cab_dev_);
       block_la_max_ = std::move(other.block_la_max_);
       block_lb_max_ = std::move(other.block_lb_max_);
@@ -697,6 +705,9 @@ public:
     block_offsets_dev.reset();
     cab_block_offset_dev.reset();
     coef_dev_.reset();
+    coef_offsets_dev_.reset();
+    task_lp_.clear();
+    coef_lp_diff_ = -1;
     cab_dev_.reset();
     block_la_max_.clear();
     block_lb_max_.clear();
@@ -805,6 +816,7 @@ public:
                                 int *lp_diff);
   void integrate_one_grid_level(const int level, int *lp_diff);
   void compute_hab_coefficients();
+  void prepare_integrate_workspace();
   /* basic checksum computation for simple verification that the object is sane
    */
   void compute_checksum() { checksum_ = compute_checksum_(); }
@@ -816,6 +828,7 @@ public:
     }
   }
   void calculate_all_coefficients(const enum grid_func func, int *lp_diff);
+  void prepare_coef_workspace(const int lp_diff);
   void prepare_cab_workspace(const int la_max_diff, const int lb_max_diff);
 
 private:

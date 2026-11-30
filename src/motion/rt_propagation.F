@@ -47,6 +47,7 @@ MODULE rt_propagation
    USE input_constants,                 ONLY: do_admm_basis_projection,&
                                               do_admm_exch_scaling_none,&
                                               do_admm_purify_none,&
+                                              do_loc_none,&
                                               real_time_propagation,&
                                               use_restart_wfn,&
                                               use_rt_restart,&
@@ -103,6 +104,7 @@ MODULE rt_propagation
                                               get_restart_wfn,&
                                               read_moments,&
                                               recalculate_fields,&
+                                              rt_localize_initial_mos,&
                                               warn_section_unused
    USE rt_propagation_velocity_gauge,   ONLY: velocity_gauge_ks_matrix
    USE rt_propagator_init,              ONLY: init_propagators,&
@@ -130,7 +132,7 @@ CONTAINS
       TYPE(force_env_type), POINTER                      :: force_env
 
       INTEGER                                            :: aspc_order
-      LOGICAL                                            :: magnetic, track_current, &
+      LOGICAL                                            :: do_kpoints, magnetic, track_current, &
                                                             track_current_int, vel_reprs
       TYPE(dft_control_type), POINTER                    :: dft_control
       TYPE(global_environment_type), POINTER             :: globenv
@@ -147,8 +149,14 @@ CONTAINS
       CALL cite_reference(Andermatt2016)
 
       CALL force_env_get(force_env=force_env, qs_env=qs_env, globenv=globenv)
-      CALL get_qs_env(qs_env, dft_control=dft_control, energy=energy)
+      CALL get_qs_env(qs_env, dft_control=dft_control, energy=energy, do_kpoints=do_kpoints)
       rtp_control => dft_control%rtp_control
+
+      ! The propagation works with the Gamma-point MOs and matrices only
+      IF (do_kpoints) THEN
+         CALL cp_abort(__LOCATION__, "RTP/EMD is not implemented with k-points: "// &
+                       "remove the DFT%KPOINTS section")
+      END IF
 
       ! The RTP/EMD ADMM implementation (density fit, KS merge and forces) only supports
       ! basis projection without purification and without exchange scaling
@@ -290,6 +298,10 @@ CONTAINS
       rtp_control => dft_control%rtp_control
 
       IF (rtp_control%initial_wfn == use_scf_wfn) THEN
+         IF (rtp_control%localize_initial_wfn .AND. .NOT. rtp%linear_scaling) THEN
+            CALL get_qs_env(qs_env, mos=mos)
+            CALL rt_localize_initial_mos(qs_env, mos)
+         END IF
          IF (rtp_control%apply_delta_pulse .OR. rtp_control%apply_delta_pulse_mag) THEN
             CALL apply_delta_pulse(qs_env, rtp, rtp_control)
          ELSE
@@ -369,11 +381,15 @@ CONTAINS
       TYPE(global_environment_type), POINTER             :: globenv
 
       CHARACTER(len=*), PARAMETER                        :: routineN = 'run_propagation'
+      CHARACTER(len=17), DIMENSION(9), PARAMETER :: loc_print_keys = ["MOLECULAR_DIPOLES", &
+         "TOTAL_DIPOLE     ", "WANNIER_CENTERS  ", "WANNIER_SPREADS  ", "WANNIER_CUBES    ", &
+         "MOLECULAR_STATES ", "MOLECULAR_MOMENTS", "LOCALIZED_MOMENTS", "WANNIER_STATES   "]
 
       INTEGER                                            :: aspc_order, handle, i_iter, i_step, &
-                                                            max_iter, max_steps, output_unit, &
-                                                            unit_nr
-      LOGICAL                                            :: moments_read, should_stop
+                                                            ikey, loc_method, max_iter, max_steps, &
+                                                            output_unit, unit_nr
+      LOGICAL                                            :: explicit, loc_print, magnetic, &
+                                                            moments_read, should_stop, vel_reprs
       REAL(Kind=dp)                                      :: eps_ener, time_iter_start, &
                                                             time_iter_stop, used_time
       TYPE(cp_logger_type), POINTER                      :: logger
@@ -383,7 +399,10 @@ CONTAINS
       TYPE(qs_energy_type), POINTER                      :: energy
       TYPE(rt_prop_type), POINTER                        :: rtp
       TYPE(rtp_control_type), POINTER                    :: rtp_control
-      TYPE(section_vals_type), POINTER                   :: input, moments_section, rtp_section
+      TYPE(section_vals_type), POINTER                   :: input, loc_print_section, &
+                                                            moments_section, print_key, rtp_section
+
+! print keys of DFT%LOCALIZE%PRINT that trigger the localization in rtp_localize
 
       should_stop = .FALSE.
       CALL timeset(routineN, handle)
@@ -417,6 +436,35 @@ CONTAINS
       rtp_section => section_vals_get_subs_vals(input, "DFT%REAL_TIME_PROPAGATION")
       output_unit = cp_print_key_unit_nr(logger, rtp_section, "PRINT%PROGRAM_RUN_INFO", &
                                          extension=".scfLog")
+
+      ! The localization along the propagation (rtp_localize) acts on the real part of the MOs only
+      loc_print_section => section_vals_get_subs_vals(input, "DFT%LOCALIZE%PRINT")
+      loc_print = .FALSE.
+      DO ikey = 1, SIZE(loc_print_keys)
+         print_key => section_vals_get_subs_vals(loc_print_section, TRIM(loc_print_keys(ikey)))
+         CALL section_vals_get(print_key, explicit=explicit)
+         loc_print = loc_print .OR. explicit
+      END DO
+      IF (loc_print .AND. .NOT. rtp%linear_scaling) THEN
+         CALL cp_warn(__LOCATION__, "DFT%LOCALIZE%PRINT along RTP: the localization uses only the "// &
+                      "real part of the propagated MOs, and always the occupied MOs (STATES and "// &
+                      "LIST_UNOCCUPIED are ignored). The localized properties (Wannier centers and "// &
+                      "spreads, dipoles, moments) can deviate strongly from those of the time-dependent "// &
+                      "density, compare e.g. LOCALIZE%PRINT%TOTAL_DIPOLE with DFT%PRINT%MOMENTS.")
+         ! Operators that couple the real and imaginary parts need a unitary localization of
+         ! the complex MOs, which is not implemented
+         print_key => section_vals_get_subs_vals(loc_print_section, "LOCALIZED_MOMENTS")
+         CALL section_vals_get(print_key, explicit=explicit)
+         CALL section_vals_val_get(print_key, "MAGNETIC", l_val=magnetic)
+         CALL section_vals_val_get(print_key, "VEL_REPRS", l_val=vel_reprs)
+         CALL section_vals_val_get(input, "DFT%LOCALIZE%METHOD", i_val=loc_method)
+         IF (explicit .AND. (magnetic .OR. vel_reprs) .AND. loc_method /= do_loc_none) THEN
+            CALL cp_abort(__LOCATION__, "LOCALIZE%PRINT%LOCALIZED_MOMENTS with MAGNETIC or "// &
+                          "VEL_REPRS is not implemented along RTP with a localization method: "// &
+                          "the localization of the complex propagated MOs is not implemented")
+         END IF
+      END IF
+
       ! Add the zero iteration moments to the moment trace
       IF (rtp_control%save_local_moments) THEN
          CALL get_rtp(rtp, rho_new=rho_new)

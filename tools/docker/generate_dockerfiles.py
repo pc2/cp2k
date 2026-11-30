@@ -437,10 +437,22 @@ def coverage() -> str:
     return (
         install_cp2k(profile="toolchain_coverage", version="psmp", revision=True)
         + rf"""
+# Install lcov for the coverage analysis.
+RUN apt-get update -qq && \
+    apt-get install -qq --no-install-recommends lcov libjson-xs-perl && \
+    rm -rf /var/lib/apt/lists/*
+
 # Run coverage test.
 COPY ./tests ./tests
-COPY ./tools/docker/scripts/test_coverage.sh .
-RUN ./test_coverage.sh 2>&1 | tee report.log
+COPY ./tools/make_cp2k/common.sh ./tools/make_cp2k/test_coverage.sh ./tools/make_cp2k/
+RUN ./tools/make_cp2k/test_coverage.sh \
+    --setup /opt/cp2k-toolchain/install/setup \
+    --regtest "--ompthreads=1 --keepalive /opt/cp2k/build/bin psmp" \
+    --build_dir /opt/cp2k/build/src \
+    --output_dir /workspace/artifacts/coverage \
+    --exclude "/opt/cp2k-toolchain/*" \
+    --gcov_timeout 10s \
+    2>&1 | tee report.log
 """
         + print_cached_report()
     )
@@ -889,6 +901,10 @@ ENV IMAGE_TAG="${{IMAGE_TAG}}"
 ARG NUM_PROCS=""
 ENV NUM_PROCS="${{NUM_PROCS}}"
 
+# Set number of packages built by spack in parallel
+ARG NUM_PACKAGES="2"
+ENV NUM_PACKAGES="${{NUM_PACKAGES}}"
+
 ARG SPACK_CACHE="s3://spack-cache --s3-endpoint-url=http://host.containers.internal:9000"
 ENV SPACK_CACHE="${{SPACK_CACHE}}"
 
@@ -898,7 +914,7 @@ COPY ./tools/spack ./tools/spack
 COPY ./tools/docker ./tools/docker
 COPY ./make_cp2k.sh .
 COPY ./tools/make_cp2k ./tools/make_cp2k
-RUN ./make_cp2k.sh -bd_only -cv {version} -gpu {gpu_model} {gcc_version_flag} -j${{NUM_PROCS}} -mpi {mpi_mode} {use_externals} {feature_flags}
+RUN ./make_cp2k.sh -bd_only -cv {version} -gpu {gpu_model} {gcc_version_flag} -j${{NUM_PROCS}} -mpi {mpi_mode} -np ${{NUM_PACKAGES}} {use_externals} {feature_flags}
 
 ###### Stage 2: Build CP2K ######
 

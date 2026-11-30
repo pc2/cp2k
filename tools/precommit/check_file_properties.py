@@ -34,14 +34,13 @@ FLAG_EXCEPTIONS = (
     r"GRID_SEP_.+",
     r"INTEL_MKL_VERSION",
     r"LIBINT2_MAX_AM_eri",
+    r"LIBINT2?_(?:ACCUM_INTS|CONTRACTED_INTS|FLOP_COUNT|MAX_VECLEN|PROFILE)$",
+    r"CP2K_LIBINT_IMAGE_CONTRACTION$",
     r"LIBGRPP",
     r"M_",
-    r"LIBINT_CONTRACTED_INTS",
     r"XC_MAJOR_VERSION",
     r"XC_MINOR_VERSION",
-    r"NDEBUG",
     r"M_PI",
-    r"OMP_DEFAULT_NONE_WITH_OOP",
     r"FTN_NO_DEFAULT_INIT",
     r"_OPENMP",
     r"__COMPILE_ARCH",
@@ -50,7 +49,6 @@ FLAG_EXCEPTIONS = (
     r"__COMPILE_REVISION",
     r"__CRAY_PM_FAKE_ENERGY",
     r"__DATA_DIR",
-    r"__FORCE_USE_FAST_MATH",
     r"__INTEL_LLVM_COMPILER",
     r"__INTEL_COMPILER",
     r"OFFLOAD_BUFFER_MEMPOOL",
@@ -59,7 +57,6 @@ FLAG_EXCEPTIONS = (
     r"__OFFLOAD_CUDA",
     r"__OFFLOAD_HIP",
     r"__PILAENV_BLOCKSIZE",
-    r"__PW_CUDA_NO_HOSTALLOC",
     r"__T_C_G0",
     r"__YUKAWA",
     r"__cplusplus",
@@ -82,8 +79,6 @@ FLAG_EXCEPTIONS = (
     r"openPMD_HAVE_MPI",
     # TODO: Add CMake support for the following flags or remove the corresponding code.
     # See also https://github.com/cp2k/cp2k/issues/4611
-    r"__PW_FPGA",
-    r"__PW_FPGA_SP",
     r"__NO_SOCKETS",
     r"__SCALAPACK_NO_WA",
     r"__STATM_RESIDENT",
@@ -103,6 +98,14 @@ STR_END_NOSPACE_RE = re.compile(r'[^ ]"\s*//\s*&')
 STR_BEGIN_NOSPACE_RE = re.compile(r'^\s*"[^ ]')
 STR_END_SPACE_RE = re.compile(r' "\s*//\s*&')
 STR_BEGIN_SPACE_RE = re.compile(r'^\s*" ')
+C_COMMENTS_AND_LITERALS_RE = re.compile(
+    r'R"(?P<delimiter>[^\s()\\]{0,16})\(.*?\)(?P=delimiter)"'
+    r'|"(?:\\.|[^"\\])*"'
+    r"|(?<!\w)(?:u8|[LuU])?'(?:\\.|[^'\\\n])+'"
+    r"|//(?:\\\n|[^\n])*|/\*.*?\*/",
+    re.DOTALL,
+)
+C_ASSERT_RE = re.compile(r"\bassert(?:\s|\\\n)*\(")
 
 
 BANNER_F = """\
@@ -137,11 +140,20 @@ C_EXTENSIONS = (".c", ".cu", ".cpp", ".cc", ".h", ".hpp")
 
 # Non-GPL licenses (directory, file, basename, or generally "startswith")
 BSD_PATHS = (
+    "src/base/cp_assert.h",
     "src/base/openmp_trace.c",
     "src/mpiwrap/cp_mpi.",
     "src/offload/",
     "src/grid/",
     "src/dbm/",
+    "src/fft/fft_api",
+    "src/fft/fft_key.h",
+    "src/fft/fft_lib",
+    "src/fft/fft_timer",
+    "src/fft/fft_unittest",
+    "src/fft/fft_utils.h",
+    "src/fft/gpu/",
+    "src/fft/LICENSE",
 )
 MIT_PATHS = ("src/grpp/",)
 
@@ -223,8 +235,27 @@ def check_file(path: pathlib.Path) -> List[str]:
     ):
         warnings += [f"{path}: contains tab character"]
 
+    # An xyz file for chemical structure starts with an integer number
+    # of atoms on the first line, whether single- or multi-framed.
+    if fn_ext == ".xyz":
+        first_line = content.split("\n")[0]
+        if not re.match(r"^\s*\d+$", first_line):
+            warnings += [
+                f"{path}: XYZ file does not start with number of atoms on first line"
+            ]
+
     if fn_ext == ".cu" and "#if defined(_OMP_H)\n#error" not in content:
         warnings += [f"{path}: misses check against OpenMP usage"]
+
+    if fn_ext in C_EXTENSIONS and "assert" in content:
+        code = C_COMMENTS_AND_LITERALS_RE.sub(
+            lambda match: " " + "\n" * match[0].count("\n"), content
+        )
+        for match in C_ASSERT_RE.finditer(code):
+            line_number = code.count("\n", 0, match.start()) + 1
+            warnings.append(
+                f"{path}:{line_number}: Please use cp_assert() for runtime assertions"
+            )
 
     # Check spaces in Fortran multi-line strings.
     if fn_ext == ".F":
@@ -314,6 +345,9 @@ def check_file(path: pathlib.Path) -> List[str]:
         if flag == "_OMP_H" and fn_ext == ".cu":
             continue
         if flag == "FLEXIBLE" and fn_ext == ".top":  # GROMACS top file
+            continue
+        if flag == "NDEBUG":
+            warnings += [f"{path}: Flag '{flag}' is not allowed"]
             continue
         if flag not in get_src_cmakelists_txt():
             warnings += [

@@ -83,8 +83,11 @@
 - CELL_OPT: optimize cell in reduced constraint coordinates
   ([#6433](https://github.com/cp2k/cp2k/pull/6433))
 - RI-HFX for GAPW low-spin ROKS ([#6496](https://github.com/cp2k/cp2k/pull/6496))
+- General unit specification for SUBSYS/VELOCITY ([#6548](https://github.com/cp2k/cp2k/pull/6548))
 - IDPP initialization for Cartesian bands ([#6570](https://github.com/cp2k/cp2k/pull/6570))
-- **TODO**
+- All requested local FFTs can be performed on the GPU by requesting PREFERRED_FFT_LIBRARY GPU
+  (requires CUDA- or HIP-offloading). The value DEFAULT asks for GPU or, if GPU-support is not
+  available, FFTW (via FFTW3 or MKL). ([#6475](https://github.com/cp2k/cp2k/pull/6475))
 
 ### New Libraries
 
@@ -104,6 +107,8 @@
 - Require an external libwignernj installation (version 0.8 or newer)
   ([#5961](https://github.com/cp2k/cp2k/pull/5961))
 - Require FFTW3 as hard dependency ([#6119](https://github.com/cp2k/cp2k/pull/6119))
+- PREFERRED_FFT_LIBRARY does not anymore take the values FFTSG and FFTW3. The
+  Stefan-Goedecker-backend was removed. ([#6475](https://github.com/cp2k/cp2k/pull/6475))
 - **TODO**
 
 ### Fixes

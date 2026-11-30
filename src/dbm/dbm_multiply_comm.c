@@ -8,7 +8,7 @@
 #include "../mpiwrap/cp_mpi.h"
 #include "../offload/offload_mempool.h"
 
-#include <assert.h>
+#include "../base/cp_assert.h"
 #include <limits.h>
 #include <omp.h>
 #include <stdlib.h>
@@ -68,9 +68,9 @@ static int lcm(const int a, const int b) { return (a * b) / gcd(a, b); }
 static int checked_byte_count(const int nelements, const size_t element_size) {
   // MPI displacements/counts are int; unchecked multiplication could overflow
   // silently and corrupt the alltoallv layout.
-  assert(0 <= nelements);
-  assert(element_size <= INT_MAX);
-  assert(nelements <= INT_MAX / (int)element_size);
+  cp_assert(0 <= nelements);
+  cp_assert(element_size <= INT_MAX);
+  cp_assert(nelements <= INT_MAX / (int)element_size);
   return nelements * (int)element_size;
 }
 
@@ -120,8 +120,8 @@ static void compute_data_recv_count(const int nranks,
           &blks_recv[blks_recv_displ[irank] + i];
       const int block_size =
           free_index_sizes[blk->free_index] * sum_index_sizes[blk->sum_index];
-      assert(block_size >= 0);
-      assert(data_recv_count[irank] <= INT_MAX - block_size);
+      cp_assert(block_size >= 0);
+      cp_assert(data_recv_count[irank] <= INT_MAX - block_size);
       data_recv_count[irank] += block_size;
     }
   }
@@ -191,7 +191,7 @@ static void create_pack_plans(const bool trans_matrix, const bool trans_dist,
     for (int ipack = 0; ipack < npacks; ipack++) {
       const int nblks = nblks_per_pack[ipack];
       plans_per_pack[ipack] = malloc(nblks * sizeof(plan_t));
-      assert(plans_per_pack[ipack] != NULL || nblks == 0);
+      cp_assert(plans_per_pack[ipack] != NULL || nblks == 0);
     }
 
     // 2nd pass: Plan where to send each block.
@@ -263,6 +263,18 @@ static void copy_pack_block(const bool trans_matrix, const dbm_block_t *blk,
 }
 
 /*******************************************************************************
+ * \brief Private routine for computing a block's squared norm (read-only).
+ ******************************************************************************/
+static inline float block_norm(const double data[], const int size) {
+  // Compute norm as double, return as float.
+  double norm = 0.0;
+  for (int i = 0; i < size; i++) {
+    norm += data[i] * data[i];
+  }
+  return (float)norm;
+}
+
+/*******************************************************************************
  * \brief Private routine for filling send buffers.
  * \author Ole Schuett
  ******************************************************************************/
@@ -304,8 +316,8 @@ static void fill_send_buffers(
       icumsum(nranks, blks_send_count, blks_send_displ);
       icumsum(nranks, data_send_count, data_send_displ);
       const int m = nranks - 1;
-      assert(nblks_send == blks_send_displ[m] + blks_send_count[m]);
-      assert(ndata_send == data_send_displ[m] + data_send_count[m]);
+      cp_assert(nblks_send == blks_send_displ[m] + blks_send_count[m]);
+      cp_assert(ndata_send == data_send_displ[m] + data_send_count[m]);
     }
 
     // 4th pass: Fill blks_send and data_send arrays.
@@ -351,7 +363,8 @@ static int compare_pack_blocks_by_sum_index(const void *a, const void *b) {
  ******************************************************************************/
 static dbm_pack_t pack_local_matrix(const bool trans_matrix,
                                     const dbm_matrix_t *matrix,
-                                    const int nshards, double *seconds_sort) {
+                                    const int nshards, double *seconds_sort,
+                                    const bool zero_copy) {
   dbm_pack_t pack = {0};
   if (dbm_get_num_blocks(matrix) == 0) {
     return pack;
@@ -359,7 +372,7 @@ static dbm_pack_t pack_local_matrix(const bool trans_matrix,
   const int nthreads = omp_get_max_threads();
   const size_t count = (size_t)nthreads * nshards;
   int *const workspace = malloc(2 * count * sizeof(int));
-  assert(workspace != NULL);
+  cp_assert(workspace != NULL);
   int *const block_offsets = workspace;
   int *const data_offsets = workspace + count;
   int shard_start[nshards + 1];
@@ -404,7 +417,14 @@ static dbm_pack_t pack_local_matrix(const bool trans_matrix,
       shard_start[nshards] = pack.nblocks;
       pack.blocks =
           allocate_comm_buffer(pack.nblocks * sizeof(dbm_pack_block_t));
-      pack.data = allocate_comm_buffer(pack.data_size * sizeof(double));
+      if (zero_copy) {
+        pack.src = malloc(pack.nblocks * sizeof(double *));
+        cp_assert(pack.src != NULL);
+        pack.transposed = trans_matrix;
+        pack.data = NULL;
+      } else {
+        pack.data = allocate_comm_buffer(pack.data_size * sizeof(double));
+      }
     }
 #pragma omp barrier
     // Keep the frequently updated cursors private to avoid false sharing.
@@ -420,10 +440,21 @@ static dbm_pack_t pack_local_matrix(const bool trans_matrix,
         const int target = free_index % nshards;
         const int row_size = matrix->row_sizes[blk->row];
         const int col_size = matrix->col_sizes[blk->col];
-        copy_pack_block(trans_matrix, blk, row_size, col_size, shard->data,
-                        pack.data, data[target],
-                        &pack.blocks[blocks[target]++]);
-        data[target] += row_size * col_size;
+        if (zero_copy) {
+          const int idx = blocks[target]++;
+          double *const src = shard->data + blk->offset;
+          pack.src[idx] = src;
+          dbm_pack_block_t *const pb = &pack.blocks[idx];
+          pb->free_index = free_index;
+          pb->sum_index = trans_matrix ? blk->row : blk->col;
+          pb->offset = idx;
+          pb->norm = block_norm(src, row_size * col_size);
+        } else {
+          copy_pack_block(trans_matrix, blk, row_size, col_size, shard->data,
+                          pack.data, data[target],
+                          &pack.blocks[blocks[target]++]);
+          data[target] += row_size * col_size;
+        }
       }
     }
 
@@ -474,7 +505,7 @@ static void postprocess_received_blocks(
   memset(nblocks_per_shard, 0, nshards * sizeof(int));
   dbm_pack_block_t *blocks_tmp =
       malloc(nblocks_recv * sizeof(dbm_pack_block_t));
-  assert(blocks_tmp != NULL || nblocks_recv == 0);
+  cp_assert(blocks_tmp != NULL || nblocks_recv == 0);
 
 #pragma omp parallel
   {
@@ -528,9 +559,9 @@ static dbm_packed_matrix_t pack_matrix(const bool trans_matrix,
                                        const bool trans_dist,
                                        const dbm_matrix_t *restrict matrix,
                                        const dbm_distribution_t *restrict dist,
-                                       const int nticks,
+                                       const int nticks, const bool zero_copy,
                                        dbm_comm_iterator_t *iter) {
-  assert(cp_mpi_comms_are_similar(matrix->dist->comm, dist->comm));
+  cp_assert(cp_mpi_comms_are_similar(matrix->dist->comm, dist->comm));
 
   // The row/col indicies are distributed along one cart dimension and the
   // ticks are distributed along the other cart dimension.
@@ -543,19 +574,20 @@ static dbm_packed_matrix_t pack_matrix(const bool trans_matrix,
 
   // Allocate packed matrix.
   const int nsend_packs = nticks / dist_ticks->nranks;
-  assert(nsend_packs * dist_ticks->nranks == nticks);
-  dbm_packed_matrix_t packed;
+  cp_assert(nsend_packs * dist_ticks->nranks == nticks);
+  // recv_pack.src must be NULL on the MPI path.
+  dbm_packed_matrix_t packed = {0};
   packed.dist_indices = dist_indices;
   packed.dist_ticks = dist_ticks;
   packed.nsend_packs = nsend_packs;
-  packed.send_packs = malloc(nsend_packs * sizeof(dbm_pack_t));
-  assert(packed.send_packs != NULL || nsend_packs == 0);
+  packed.send_packs = calloc(nsend_packs, sizeof(dbm_pack_t));
+  cp_assert(packed.send_packs != NULL || nsend_packs == 0);
 
   if (dist->nranks == 1) {
-    assert(nsend_packs == 1);
-    packed.send_packs[0] = pack_local_matrix(
-        trans_matrix, matrix, dist_indices->nshards, &iter->seconds_sort);
-    packed.recv_pack = (dbm_pack_t){0};
+    cp_assert(nsend_packs == 1);
+    packed.send_packs[0] =
+        pack_local_matrix(trans_matrix, matrix, dist_indices->nshards,
+                          &iter->seconds_sort, zero_copy);
     packed.max_nblocks = packed.send_packs[0].nblocks;
     packed.max_data_size = packed.send_packs[0].data_size;
     return packed;
@@ -685,7 +717,7 @@ static dbm_pack_t *sendrecv_pack(const int itick, const int nticks,
   const int send_rank = (my_rank + nticks - itick_of_rank0) % nranks;
   const int send_itick = (itick_of_rank0 + send_rank) % nticks;
   const int send_ipack = send_itick / nranks;
-  assert(send_itick % nranks == my_rank);
+  cp_assert(send_itick % nranks == my_rank);
 
   // Compute receive rank and pack.
   const int recv_rank = itick % nranks;
@@ -693,7 +725,7 @@ static dbm_pack_t *sendrecv_pack(const int itick, const int nticks,
 
   dbm_pack_t *send_pack = &packed->send_packs[send_ipack];
   if (send_rank == my_rank) {
-    assert(send_rank == recv_rank && send_ipack == recv_ipack);
+    cp_assert(send_rank == recv_rank && send_ipack == recv_ipack);
     return send_pack; // Local pack, no mpi needed.
   } else {
     *bytes += (int64_t)send_pack->nblocks * sizeof(dbm_pack_block_t) +
@@ -712,7 +744,7 @@ static dbm_pack_t *sendrecv_pack(const int itick, const int nticks,
         /*recvtag=*/recv_ipack,
         /*comm=*/packed->dist_ticks->comm);
 
-    assert(nblocks_in_bytes % sizeof(dbm_pack_block_t) == 0);
+    cp_assert(nblocks_in_bytes % sizeof(dbm_pack_block_t) == 0);
     packed->recv_pack.nblocks = nblocks_in_bytes / sizeof(dbm_pack_block_t);
 
     // Exchange data.
@@ -741,6 +773,7 @@ static void free_packed_matrix(dbm_packed_matrix_t *packed) {
   for (int ipack = 0; ipack < packed->nsend_packs; ipack++) {
     free_comm_buffer(packed->send_packs[ipack].blocks);
     free_comm_buffer(packed->send_packs[ipack].data);
+    free(packed->send_packs[ipack].src);
   }
   free(packed->send_packs);
 }
@@ -753,9 +786,10 @@ dbm_comm_iterator_t *dbm_comm_iterator_start(const bool transa,
                                              const bool transb,
                                              const dbm_matrix_t *matrix_a,
                                              const dbm_matrix_t *matrix_b,
-                                             const dbm_matrix_t *matrix_c) {
+                                             const dbm_matrix_t *matrix_c,
+                                             const bool zero_copy) {
   dbm_comm_iterator_t *iter = malloc(sizeof(dbm_comm_iterator_t));
-  assert(iter != NULL);
+  cp_assert(iter != NULL);
   iter->dist = matrix_c->dist;
 
   // During each communication tick we'll fetch a pack_a and pack_b.
@@ -767,10 +801,10 @@ dbm_comm_iterator_t *dbm_comm_iterator_start(const bool transa,
   iter->bytes_alltoall = iter->bytes_shift = 0;
 
   // 1.arg=source dimension, 2.arg=target dimension, false=rows, true=columns.
-  iter->packed_a =
-      pack_matrix(transa, false, matrix_a, iter->dist, iter->nticks, iter);
-  iter->packed_b =
-      pack_matrix(!transb, true, matrix_b, iter->dist, iter->nticks, iter);
+  iter->packed_a = pack_matrix(transa, false, matrix_a, iter->dist,
+                               iter->nticks, zero_copy, iter);
+  iter->packed_b = pack_matrix(!transb, true, matrix_b, iter->dist,
+                               iter->nticks, zero_copy, iter);
 
   return iter;
 }

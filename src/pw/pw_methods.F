@@ -34,18 +34,15 @@ MODULE pw_methods
    USE kinds, ONLY: dp
    USE machine, ONLY: m_memory
    USE mathconstants, ONLY: gaussi, &
+                            twopi, &
                             z_zero
    USE pw_copy_all, ONLY: pw_copy_match
-   USE pw_fpga, ONLY: pw_fpga_c1dr3d_3d_dp, &
-                      pw_fpga_c1dr3d_3d_sp, &
-                      pw_fpga_init_bitstream, &
-                      pw_fpga_r3dc1d_3d_dp, &
-                      pw_fpga_r3dc1d_3d_sp
-   USE pw_gpu, ONLY: pw_gpu_c1dr3d_3d, &
-                     pw_gpu_c1dr3d_3d_ps, &
-                     pw_gpu_r3dc1d_3d, &
-                     pw_gpu_r3dc1d_3d_ps
-   USE pw_grid_types, ONLY: HALFSPACE, &
+   USE fft_gpu, ONLY: fft_gpu_c1dr3d_3d, &
+                      fft_gpu_c1dr3d_3d_ps, &
+                      fft_gpu_r3dc1d_3d, &
+                      fft_gpu_r3dc1d_3d_ps
+   USE pw_grid_types, ONLY: FULLSPACE, &
+                            HALFSPACE, &
                             PW_MODE_DISTRIBUTED, &
                             PW_MODE_LOCAL, &
                             pw_grid_type
@@ -62,6 +59,7 @@ MODULE pw_methods
 
    PUBLIC :: pw_zero, pw_structure_factor, pw_smoothing
    PUBLIC :: pw_copy, pw_axpy, pw_transfer, pw_scale
+   PUBLIC :: pw_real_fourier_aliases
    PUBLIC :: pw_gauss_damp, pw_compl_gauss_damp, pw_derive, pw_laplace, pw_dr2, pw_write, pw_multiply
    PUBLIC :: pw_log_deriv_gauss, pw_log_deriv_compl_gauss, pw_log_deriv_mix_cl, pw_log_deriv_trunc
    PUBLIC :: pw_gauss_damp_mix, pw_multiply_with
@@ -228,6 +226,47 @@ MODULE pw_methods
    END INTERFACE
 
 CONTAINS
+
+! **************************************************************************************************
+!> \brief Physical wave vectors represented by one real full-box Fourier coefficient.
+!>        Each even-grid boundary represents both signs in that direction. Average the returned
+!>        vectors independently, including intersections of two or three Nyquist planes.
+!>        Half-space and spherical frequency conventions remain unchanged.
+!> \param grid Native reciprocal layout and physical cell.
+!> \param index Local coefficient index.
+!> \param vectors Physical aliases in the first count columns, each with weight 1/count.
+!> \param count Number of represented aliases, between one and eight.
+! **************************************************************************************************
+   SUBROUTINE pw_real_fourier_aliases(grid, index, vectors, count)
+      TYPE(pw_grid_type), INTENT(IN) :: grid
+      INTEGER, INTENT(IN) :: index
+      REAL(dp), INTENT(OUT) :: vectors(3, 8)
+      INTEGER, INTENT(OUT) :: count
+
+      INTEGER :: axis, mask
+      LOGICAL :: boundary(3)
+      REAL(dp) :: vector(3)
+
+      CPASSERT(index >= 1 .AND. index <= SIZE(grid%g, 2))
+      vectors = 0.0_dp
+      vectors(:, 1) = grid%g(:, index)
+      count = 1
+      IF (grid%grid_span /= FULLSPACE .OR. grid%spherical) RETURN
+      boundary = MOD(grid%npts, 2) == 0 .AND. ABS(grid%g_hat(:, index)) == grid%npts/2
+      IF (.NOT. ANY(boundary)) RETURN
+      count = 0
+      masks: DO mask = 0, 7
+         vector = grid%g(:, index)
+         DO axis = 1, 3
+            IF (.NOT. BTEST(mask, axis - 1)) CYCLE
+            IF (.NOT. boundary(axis)) CYCLE masks
+            vector = vector - twopi*REAL(SIGN(1, grid%g_hat(axis, index)), dp)*grid%dh_inv(axis, :)
+         END DO
+         count = count + 1
+         vectors(:, count) = vector
+      END DO masks
+   END SUBROUTINE pw_real_fourier_aliases
+
    #:for kind, type in pw_list
       #:for space in pw_spaces
 ! **************************************************************************************************
@@ -1165,8 +1204,8 @@ CONTAINS
                                                                                        out_unit
                                  #:if (space=="rs" and kind=="r3d" and kind2=="c1d") or (space=="gs" and kind=="c1d" and kind2=="r3d")
                                     INTEGER, DIMENSION(3)                              :: nloc
-#if defined(__OFFLOAD) && !defined(__NO_OFFLOAD_PW)
-                                    LOGICAL                                            :: use_pw_gpu
+#if defined(__OFFLOAD) && !defined(__NO_OFFLOAD_FFT)
+                                    LOGICAL                                            :: use_fft_gpu
 #endif
                                  #:endif
                                  INTEGER, DIMENSION(:), POINTER                     :: n
@@ -1236,27 +1275,8 @@ CONTAINS
                                           CALL pw_gather_s_${kind2}$_c3d(pw2, c_out)
                                           DEALLOCATE (c_out)
                                        #:elif kind=="r3d" and kind2=="c1d"
-#if defined(__OFFLOAD) && !defined(__NO_OFFLOAD_PW)
-                                          CALL pw_gpu_r3dc1d_3d(pw1, pw2)
-#elif defined (__PW_FPGA)
-                                          ALLOCATE (c_out(n(1), n(2), n(3)))
-                                          ! check if bitstream for the fft size is present
-                                          ! if not, perform fft3d in CPU
-                                          IF (pw_fpga_init_bitstream(n) == 1) THEN
-                                             CALL pw_copy_to_array(pw1, c_out)
-#if (__PW_FPGA_SP && __PW_FPGA)
-                                             CALL pw_fpga_r3dc1d_3d_sp(n, c_out)
-#else
-                                             CALL pw_fpga_r3dc1d_3d_dp(n, c_out)
-#endif
-                                             CALL zdscal(n(1)*n(2)*n(3), 1.0_dp/pw1%pw_grid%ngpts, c_out, 1)
-                                             CALL pw_gather_s_${kind2}$_c3d(pw2, c_out)
-                                          ELSE
-                                             CALL pw_copy_to_array(pw1, c_out)
-                                             CALL fft3d(FWFFT, n, c_out, debug=test)
-                                             CALL pw_gather_s_${kind2}$_c3d(pw2, c_out)
-                                          END IF
-                                          DEALLOCATE (c_out)
+#if defined(__OFFLOAD) && !defined(__NO_OFFLOAD_FFT)
+                                          CALL fft_gpu_r3dc1d_3d(pw1, pw2)
 #else
                                           ALLOCATE (c_out(n(1), n(2), n(3)))
                                           c_out = 0.0_dp
@@ -1285,33 +1305,8 @@ CONTAINS
                                           CALL pw_scatter_s_${kind}$_c3d(pw1, c_out)
                                           CALL fft3d(BWFFT, n, c_out, debug=test)
                                        #:elif kind=="c1d" and kind2=="r3d"
-#if defined(__OFFLOAD) && !defined(__NO_OFFLOAD_PW)
-                                          CALL pw_gpu_c1dr3d_3d(pw1, pw2)
-#elif defined (__PW_FPGA)
-                                          ALLOCATE (c_out(n(1), n(2), n(3)))
-                                          ! check if bitstream for the fft size is present
-                                          ! if not, perform fft3d in CPU
-                                          IF (pw_fpga_init_bitstream(n) == 1) THEN
-                                             CALL pw_scatter_s_${kind}$_c3d(pw1, c_out)
-                                             ! transform using FPGA
-#if (__PW_FPGA_SP && __PW_FPGA)
-                                             CALL pw_fpga_c1dr3d_3d_sp(n, c_out)
-#else
-                                             CALL pw_fpga_c1dr3d_3d_dp(n, c_out)
-#endif
-                                             CALL zdscal(n(1)*n(2)*n(3), 1.0_dp, c_out, 1)
-                                             ! use real part only
-                                             CALL pw_copy_from_array(pw2, c_out)
-                                          ELSE
-                                             IF (test .AND. out_unit > 0) WRITE (out_unit, '(A)') "  PW_SCATTER : 3d -> 1d "
-                                             CALL pw_scatter_s_${kind}$_c3d(pw1, c_out)
-                                             ! transform
-                                             CALL fft3d(BWFFT, n, c_out, debug=test)
-                                             ! use real part only
-                                             IF (test .AND. out_unit > 0) WRITE (out_unit, '(A)') "  REAL part "
-                                             CALL pw_copy_from_array(pw2, c_out)
-                                          END IF
-                                          DEALLOCATE (c_out)
+#if defined(__OFFLOAD) && !defined(__NO_OFFLOAD_FFT)
+                                          CALL fft_gpu_c1dr3d_3d(pw1, pw2)
 #else
                                           ALLOCATE (c_out(n(1), n(2), n(3)))
                                           IF (test .AND. out_unit > 0) WRITE (out_unit, '(A)') "  PW_SCATTER : 3d -> 1d "
@@ -1370,11 +1365,11 @@ CONTAINS
                                              WRITE (out_unit, '(A)') "  PW_GATHER : 2d -> 1d "
                                           CALL pw_gather_p_${kind2}$ (pw2, grays)
                                        #:elif kind=="r3d" and kind2=="c1d"
-#if defined(__OFFLOAD) && !defined(__NO_OFFLOAD_PW)
+#if defined(__OFFLOAD) && !defined(__NO_OFFLOAD_FFT)
                                           ! (no ray dist. is not efficient in CUDA)
-                                          use_pw_gpu = pw1%pw_grid%para%ray_distribution
-                                          IF (use_pw_gpu) THEN
-                                             CALL pw_gpu_r3dc1d_3d_ps(pw1, pw2)
+                                          use_fft_gpu = pw1%pw_grid%para%ray_distribution
+                                          IF (use_fft_gpu) THEN
+                                             CALL fft_gpu_r3dc1d_3d_ps(pw1, pw2)
                                           ELSE
 #endif
 !..   prepare input
@@ -1397,7 +1392,7 @@ CONTAINS
                                              CALL pw_gather_p_${kind2}$ (pw2, grays)
                                              DEALLOCATE (c_in)
 
-#if defined(__OFFLOAD) && !defined(__NO_OFFLOAD_PW)
+#if defined(__OFFLOAD) && !defined(__NO_OFFLOAD_FFT)
                                           END IF
 #endif
                                        #:endif
@@ -1420,11 +1415,11 @@ CONTAINS
                                           END IF
                                           !..prepare output (nothing to do)
                                        #:elif kind=="c1d" and kind2=="r3d"
-#if defined(__OFFLOAD) && !defined(__NO_OFFLOAD_PW)
+#if defined(__OFFLOAD) && !defined(__NO_OFFLOAD_FFT)
                                           ! (no ray dist. is not efficient in CUDA)
-                                          use_pw_gpu = pw1%pw_grid%para%ray_distribution
-                                          IF (use_pw_gpu) THEN
-                                             CALL pw_gpu_c1dr3d_3d_ps(pw1, pw2)
+                                          use_fft_gpu = pw1%pw_grid%para%ray_distribution
+                                          IF (use_fft_gpu) THEN
+                                             CALL fft_gpu_c1dr3d_3d_ps(pw1, pw2)
                                           ELSE
 #endif
 !..   prepare input
@@ -1448,7 +1443,7 @@ CONTAINS
                                                 WRITE (out_unit, '(A)') "  Real part "
                                              CALL pw_copy_from_array(pw2, c_in)
                                              DEALLOCATE (c_in)
-#if defined(__OFFLOAD) && !defined(__NO_OFFLOAD_PW)
+#if defined(__OFFLOAD) && !defined(__NO_OFFLOAD_FFT)
                                           END IF
 #endif
                                        #:endif

@@ -78,7 +78,9 @@ MODULE input_constants
                                                CHARGE_SCALE_FACTOR = 1.00_dp
    ! BAND
    INTEGER, PARAMETER, PUBLIC               :: band_md_opt = 0, &
-                                               band_diis_opt = 1
+                                               band_diis_opt = 1, &
+                                               band_fire_opt = 2, &
+                                               band_fire2_opt = 3
 
    INTEGER, PARAMETER, PUBLIC               :: do_band_cartesian = 0, &
                                                do_band_collective = 1
@@ -299,6 +301,8 @@ MODULE input_constants
                                                do_method_pm6fm = 18, &
                                                do_method_pw = 19, &
                                                do_method_xtb = 20
+
+   INTEGER, PARAMETER, PUBLIC               :: uspp_method_direct = 0, uspp_method_inverse = 1, uspp_method_inverse_1c = 2
 
    INTEGER, PARAMETER, PUBLIC               :: do_multipole_section_on = 0, &
                                                do_multipole_section_off = 1
@@ -577,7 +581,9 @@ MODULE input_constants
 
    INTEGER, PARAMETER, PUBLIC               :: default_lbfgs_method_id = 1, &
                                                default_bfgs_method_id = 2, &
-                                               default_cg_method_id = 3
+                                               default_cg_method_id = 3, &
+                                               default_fire_method_id = 4, &
+                                               default_fire2_method_id = 5
 
    INTEGER, PARAMETER, PUBLIC               :: bfgs_direct = 1, bfgs_inverse = 2
 
@@ -988,9 +994,6 @@ MODULE input_constants
                                                diag_update_method_adiis = 2
 
    ! FFT library
-   ! these might need sync with fft_lib.F
-   INTEGER, PARAMETER, PUBLIC               :: do_fft_sg = 1, &
-                                               do_fft_fftw3 = 3
    INTEGER, PARAMETER, PUBLIC               :: fftw_plan_estimate = 1, &
                                                fftw_plan_measure = 2, &
                                                fftw_plan_patient = 3, &
@@ -1151,8 +1154,14 @@ MODULE input_constants
                                                ri_rpa_method_gpw = 8, &
                                                ri_mp2_laplace = 9, &
                                                mp2_ri_optimize_basis = 10, &
+                                               ri_rs_rpa_method = 13, &
                                                wfc_mm_style_gemm = 11, &
                                                wfc_mm_style_syrk = 12
+
+   ! d_lP computation of periodic RI-RS with k-points
+   INTEGER, PARAMETER, PUBLIC               :: ri_rs_d_lP_auto = 0, &
+                                               ri_rs_d_lP_analytic = 1, &
+                                               ri_rs_d_lP_numeric = 2
 
    ! RPA exchange corrections
    INTEGER, PARAMETER, PUBLIC               :: rpa_exchange_none = 0, &

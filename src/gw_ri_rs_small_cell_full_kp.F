@@ -10,23 +10,25 @@
 !> \author Jan Wilhelm (with help of ChatGPT, GPT-6 Sol and GPT-6 Astra)
 ! **************************************************************************************************
 MODULE gw_ri_rs_small_cell_full_kp
+   USE gw_nevanlinna,                   ONLY: gw_qp_summary_type
+   USE gw_ri_rs_small_cell_full_kp_q0_corr,ONLY: gamma_point_correction
    USE gw_ri_rs_small_cell_full_kp_types,ONLY: gwkp_type
    USE gw_ri_rs_small_cell_full_kp_utils,ONLY: compute_Sigma_x,&
                                               compute_W0,&
-                                              compute_g_and_chi,&
+                                              compute_chi,&
                                               compute_sigma_c_from_w_pq,&
                                               prepare_ri_rs,&
                                               release_gw_work
    USE gw_utils,                        ONLY: analyt_conti_and_print,&
-                                              de_init_bs_env,&
-                                              gw_qp_summary_type
+                                              de_init_bs_env
    USE input_constants,                 ONLY: evGW0
    USE kinds,                           ONLY: dp
    USE physcon,                         ONLY: evolt
    USE post_scf_bandstructure_types,    ONLY: band_edges_type,&
                                               post_scf_bandstructure_type
    USE post_scf_bandstructure_utils,    ONLY: get_VBM_CBM_bandgaps,&
-                                              get_all_VBM_CBM_bandgaps
+                                              get_all_VBM_CBM_bandgaps,&
+                                              write_band_edges
    USE qs_environment_types,            ONLY: qs_environment_type
    USE time_frequency_grids,            ONLY: transform_time_to_frequency
 #include "./base/base_uses.f90"
@@ -101,7 +103,7 @@ CONTAINS
 !>      evGW₀ updates the energies entering G while retaining Wᶜ from the first cycle.
 !>
 !> Γ-point corrections are included as ΔWᶜ_Γ and ΔV_Γ; their construction is not shown here:
-!> compute_G_and_chi prepares ΔWᶜ_Γ through gamma_point_correction.
+!> gamma_point_correction prepares ΔWᶜ_Γ.
 !> compute_Sigma_c_from_W_PQ adds it to Wᶜ before forming Σᶜ.
 !> compute_Sigma_x_from_V computes and applies ΔV_Γ via singular_head_cell_factors.
 !>
@@ -124,8 +126,9 @@ CONTAINS
       ! Sample AO/Bloch orbitals and fit the auxiliary functions: Eqs. (1)-(2).
       CALL prepare_ri_rs(bs_env, gwkp_env)
 
-      ! G^occ/vir_ll′(R,iτ), χ_ll′(R,iτ), and χ_PQ(q,iω): Eqs. (3)-(6).
-      CALL compute_G_and_chi(qs_env, bs_env, gwkp_env)
+      ! ΔWᶜ_Γ, then G^occ/vir_ll′(R,iτ), χ_ll′(R,iτ), and χ_PQ(q,iω): Eqs. (3)-(6).
+      CALL gamma_point_correction(bs_env, qs_env, gwkp_env)
+      CALL compute_chi(bs_env, gwkp_env)
 
       ! Screen the Coulomb interaction and transform Wᶜ to imaginary time: Eqs. (7)-(8).
       CALL compute_W0(qs_env, bs_env, gwkp_env)
@@ -217,20 +220,16 @@ CONTAINS
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'print_first_cycle_band_edges'
 
-      INTEGER                                            :: handle, u
+      INTEGER                                            :: handle
       TYPE(band_edges_type)                              :: band_edges
 
       CALL timeset(routineN, handle)
 
       CALL get_VBM_CBM_bandgaps(band_edges, bs_env%eigenval_GW, bs_env)
-      u = bs_env%unit_nr
-      IF (u > 0) THEN
-         WRITE (u, '(T2,A)') 'G0W0 from the first evGW0 cycle (without SOC):'
-         WRITE (u, '(T2,A,T61,F20.3)') 'G0W0 valence band maximum (eV):', band_edges%VBM*evolt
-         WRITE (u, '(T2,A,T61,F20.3)') 'G0W0 conduction band minimum (eV):', band_edges%CBM*evolt
-         WRITE (u, '(T2,A,T61,F20.3)') 'G0W0 indirect band gap (eV):', band_edges%IDBG*evolt
-         WRITE (u, '(T2,A,T61,F20.3)') 'G0W0 direct band gap (eV):', band_edges%DBG*evolt
+      IF (bs_env%unit_nr > 0) THEN
+         WRITE (bs_env%unit_nr, '(T2,A)') 'G0W0 from the first evGW0 cycle (without SOC):'
       END IF
+      CALL write_band_edges(band_edges, 'G0W0', bs_env, bs_env%eigenval_GW)
 
       CALL timestop(handle)
 

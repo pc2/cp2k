@@ -2,7 +2,7 @@ import math
 import re
 import sys
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any, Optional, Callable, Dict
 
 if sys.version_info >= (3, 8):
     from typing import Literal, Protocol
@@ -85,6 +85,59 @@ class GenericMatcher(Matcher):
 
 
 # ======================================================================================
+class TraceResponseMatcher(Matcher):
+    """Change of column col of a time trace from its t = 0 line to its last line.
+
+    Data lines start with the token prefix, then the time; headers do not. With one line
+    per spin at each time, the last line and the last t = 0 line are the same spin's.
+    """
+
+    def __init__(self, prefix: str, col: int):
+        self.prefix = prefix
+        self.col = col
+
+    def run(self, output: str, **kwargs: Any) -> MatchResult:
+        tol, ref = kwargs["tol"], kwargs["ref"]
+        assert isinstance(tol, float) or isinstance(tol, int)
+        assert isinstance(ref, float) or isinstance(ref, int)
+        # grep the data lines as (time, value)
+        try:
+            rows = [
+                (
+                    float(f[1].replace("D", "E")),
+                    float(f[self.col - 1].replace("D", "E")),
+                )
+                for f in map(str.split, output.split("\n"))
+                if f and f[0] == self.prefix
+            ]
+        except (IndexError, ValueError):
+            error = f"Could not parse a '{self.prefix}' line as floats.\n"
+            return MatchResult("WRONG RESULT", error, value=None)
+        start = [x for t, x in rows if t == 0.0]
+        if not start:  # e.g. a restarted run, which prints no t = 0 line
+            error = f"Result not found: '{self.prefix}' at t = 0.\n"
+            return MatchResult("WRONG RESULT", error, value=None)
+        t_end = rows[-1][0]
+        if sum(t == t_end for t, _ in rows) != len(start):
+            error = f"Lines at t = {t_end} and t = 0 differ in number.\n"
+            return MatchResult("WRONG RESULT", error, value=None)
+        value = rows[-1][1] - start[-1]
+
+        if not math.isfinite(value):
+            error = f"Result is not finite: '{value}'.\n"
+            return MatchResult("WRONG RESULT", error, value)
+
+        # compare result to reference
+        diff = value - ref
+        rel_error = abs(diff / ref if ref != 0.0 else diff)
+        if rel_error > tol:
+            error = f"Difference too large: {rel_error:.2e} > {tol}, value: {value}.\n"
+            return MatchResult("WRONG RESULT", error, value)
+
+        return MatchResult("OK", error=None, value=value)  # passed
+
+
+# ======================================================================================
 class TextPresenceMatcher(Matcher):
     def __init__(self, text: str):
         self.text = text
@@ -121,5 +174,89 @@ class TextAbsenceMatcher(Matcher):
             )
         return MatchResult("OK", error=None, value=None)
 
+
+# ======================================================================================
+# TODO remove
+class GWOrbitalSelfEnergyMatcher(Matcher):
+    """Check the shared real-frequency orbital file and one reference value."""
+
+    def run(self, output: str, **kwargs: Any) -> MatchResult:
+        method = kwargs["method"]
+        lines = output.splitlines()
+        if f"# Method: {method}" not in lines:
+            return MatchResult(
+                "WRONG RESULT", "Incorrect GW self-energy method.\n", None
+            )
+        header = "# Real_frequency_eV Re_Sigma_c_eV Im_Sigma_c_eV A_n_1_per_eV"
+        if header not in lines:
+            return MatchResult(
+                "WRONG RESULT", "Missing GW self-energy columns.\n", None
+            )
+        try:
+            rows = [
+                tuple(map(float, line.split()))
+                for line in lines
+                if line and not line.startswith("#")
+            ]
+        except ValueError:
+            return MatchResult("WRONG RESULT", "Invalid GW self-energy row.\n", None)
+        if len(rows) != kwargs["points"] or any(
+            len(row) != 4 or not all(map(math.isfinite, row)) for row in rows
+        ):
+            return MatchResult(
+                "WRONG RESULT", "Nonfinite or incomplete GW self-energy rows.\n", None
+            )
+        if any(len(line) > 80 for line in lines):
+            return MatchResult(
+                "WRONG RESULT", "GW self-energy line exceeds 80 columns.\n", None
+            )
+        if any(row[3] < -1e-12 for row in rows):
+            return MatchResult(
+                "WRONG RESULT", "Negative orbital spectral function.\n", None
+            )
+        if method == "EXACT_RPA_DIAG" and any(row[2] > 1e-12 for row in rows):
+            return MatchResult(
+                "WRONG RESULT", "Positive retarded RPA imaginary self-energy.\n", None
+            )
+        if any(rows[i + 1][0] <= rows[i][0] for i in range(len(rows) - 1)):
+            return MatchResult(
+                "WRONG RESULT", "Nonmonotonic real-frequency grid.\n", None
+            )
+        metadata = dict(
+            line[2:].split(": ", 1)
+            for line in lines
+            if line.startswith("# ") and ": " in line
+        )
+        epsilon = float(metadata["SCF_energy_eV"])
+        exchange = float(metadata["Sigma_x_minus_vxc_eV"])
+        eta = float(metadata["Green_broadening_eV"])
+        for omega, real, imag, spectral in rows:
+            gamma = eta - imag if method == "EXACT_RPA_DIAG" else eta + abs(imag)
+            expected = gamma / (
+                math.pi * ((omega - epsilon - exchange - real) ** 2 + gamma**2)
+            )
+            if not math.isclose(spectral, expected, rel_tol=2e-8, abs_tol=1e-12):
+                return MatchResult(
+                    "WRONG RESULT",
+                    "Spectral function disagrees with documented Dyson equation.\n",
+                    None,
+                )
+        value = min(rows, key=lambda row: abs(row[0]))[1]
+        ref, tol = kwargs["ref"], kwargs["tol"]
+        if abs(value - ref) > tol * max(abs(ref), 1.0):
+            return MatchResult(
+                "WRONG RESULT", f"Real self-energy at zero differs: {value}.\n", value
+            )
+        return MatchResult("OK", None, value)
+
+
+# ======================================================================================
+MATCHER_CLASSES: Dict[str, Callable[..., Matcher]] = {
+    "GenericMatcher": GenericMatcher,
+    "TextPresenceMatcher": TextPresenceMatcher,
+    "TextAbsenceMatcher": TextAbsenceMatcher,
+    "TraceResponseMatcher": TraceResponseMatcher,
+    "GWOrbitalSelfEnergyMatcher": GWOrbitalSelfEnergyMatcher,
+}
 
 # EOF

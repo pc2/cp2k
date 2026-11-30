@@ -26,7 +26,6 @@ MODULE gw_auto_ri_generate_RI_basis
                                               coulomb_integral_init,&
                                               coulomb_operator_type
    USE cp_blacs_env,                    ONLY: cp_blacs_env_type
-   USE cp_cfm_types,                    ONLY: cp_cfm_get_submatrix
    USE cp_dbcsr_api,                    ONLY: &
         dbcsr_create, dbcsr_distribution_get, dbcsr_distribution_new, dbcsr_distribution_release, &
         dbcsr_distribution_type, dbcsr_finalize, dbcsr_put_block, dbcsr_release, dbcsr_type, &
@@ -44,6 +43,7 @@ MODULE gw_auto_ri_generate_RI_basis
                                               cp_fm_release,&
                                               cp_fm_type
    USE generic_os_integrals,            ONLY: int_operators_r12_ab_os
+   USE gw_ri_rs_small_cell_full_kp_lattice,ONLY: owned_mo_coefficients
    USE ieee_arithmetic,                 ONLY: ieee_is_finite
    USE input_constants,                 ONLY: do_potential_coulomb,&
                                               do_potential_short,&
@@ -84,6 +84,9 @@ MODULE gw_auto_ri_generate_RI_basis
    REAL(KIND=dp), PARAMETER :: conditioned_negative_eigenval_tolerance = SQRT(EPSILON(1.0_dp))
    ! Largest accepted deviation of the periodic AA metric from the identity after refinement.
    REAL(KIND=dp), PARAMETER :: eps_metric_defect = 1.0E-7_dp
+   ! Target eigenvalues that agree to this relative tolerance belong to one degenerate multiplet
+   ! (site symmetry of an atom, symmetry-equivalent atoms); a multiplet is kept as a whole.
+   REAL(KIND=dp), PARAMETER :: degenerate_eigenval_tolerance = 1.0E-6_dp
 
    PUBLIC :: generate_auto_ri_basis
 
@@ -110,7 +113,17 @@ CONTAINS
 !                                                                                                  !
 ! B_PQ^{A,X} = (1/N_X^A) Σ_{n∈W_occ} Σ_i^occ (φ_P^A|ρ_ni^AA)(ρ_ni^AA|φ_Q^A).                 (4)   !
 !                                                                                                  !
-! W_occ = [ε_HOMO-E_win, ε_LUMO+E_win], where E_win is OCC_EMPTY_FRONTIER_ORBITAL_WINDOW.          !
+! W_occ = [ε_HOMO-E_occ, ε_LUMO+E_emp]. For GW, E_occ = E_emp = OCC_EMPTY_FRONTIER_ORBITAL_WINDOW. !
+!                                                                                                  !
+! When an RT-BSE follows the GW, a third matrix mimics the products of two empty orbitals in       !
+! the screened exchange -(ij|W|ab) of the BSE kernel; B^A in Eq. (6) then also contains it:        !
+!                                                                                                  !
+! B_PQ^{A,E} = (1/N_E^A) Σ_{a,b∈W_emp} (φ_P^A|ρ_ab^AA)(ρ_ab^AA|φ_Q^A).                      (4a)   !
+!                                                                                                  !
+! W_emp = [ε_LUMO, ε_LUMO+E_emp] contains both empty orbitals a and b. With an RT-BSE,             !
+! E_occ = MAX(OCC_EMPTY_FRONTIER_ORBITAL_WINDOW, RTBSE%ENERGY_CUTOFF_OCC) and                      !
+! E_emp = MAX(OCC_EMPTY_FRONTIER_ORBITAL_WINDOW, RTBSE%ENERGY_CUTOFF_EMPTY) in Eqs. (4), (4a);     !
+! a non-positive RT-BSE cutoff (no truncation in the RT-BSE) includes all orbitals.                !
 !                                                                                                  !
 ! Here w_ia gives larger weight to frontier-orbital products close to the HOMO and LUMO:           !
 !                                                                                                  !
@@ -171,7 +184,8 @@ CONTAINS
       CPASSERT(.NOT. bs_env%do_periodic)
       time_start = m_walltime()
 
-      ! Compute AA target matrices B^{AA,C}, B^{AA,X} and contraction U_Pp^A in Eqs. (3)-(7).
+      ! Compute AA matrices B^{AA,C}, B^{AA,X}, B^{AA,E} (RT-BSE only) and contraction
+      ! U_Pp^A in Eqs. (3)-(7).
       CALL compute_AA_optimized_RI_basis(bs_env, U_Pp_A)
 
       CALL store_AA_basis(bs_env, U_Pp_A)
@@ -228,6 +242,12 @@ CONTAINS
 !>
 !>          B_PQ^{A,X} = (1/N_X^A) Σ_{n∈W_occ} Σ_i^occ (φ_P^A|ρ_ni^AA)(ρ_ni^AA|φ_Q^A),  (4)
 !>
+!>          B_PQ^{A,E} = (1/N_E^A) Σ_{a,b∈W_emp} (φ_P^A|ρ_ab^AA)(ρ_ab^AA|φ_Q^A),      (4a)
+!>          only when an RT-BSE follows,
+!>
+!>          W_occ = [ε_HOMO-E_occ, ε_LUMO+E_emp],  W_emp = [ε_LUMO, ε_LUMO+E_emp],
+!>          E_occ = auto_ri%energy_window_below_homo,  E_emp = auto_ri%energy_window_above_lumo,
+!>
 !>          w_ia = 1/(|ε_i-E_F| |ε_a-E_F|),  E_F = (ε_HOMO+ε_LUMO)/2,                   (5)
 !>
 !>          B^A U^A = M^A U^A λ^A,                                                      (6)
@@ -245,7 +265,8 @@ CONTAINS
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'compute_AA_optimized_RI_basis'
 
-      INTEGER :: handle, iatom, ikind, max_nAO_kind, max_nRI_kind, nAO_kind, natom, nkind, &
+      COMPLEX(KIND=dp), ALLOCATABLE                      :: coefficients(:, :, :, :)
+      INTEGER :: handle, iatom, ikind, max_nAO_kind, max_nRI_kind, nAO_kind, natom, nkind, nkp, &
          nRI_kind, RI_size_opt_AA_requested, root_rank
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: kind_of_atom, sizes_opt_RI_AA
       REAL(KIND=dp)                                      :: target_norm
@@ -288,6 +309,14 @@ CONTAINS
          DEALLOCATE (M_PQ)
       END DO
 
+      IF (bs_env%do_periodic) THEN
+         nkp = bs_env%nkp_scf_desymm
+         CPASSERT(nkp > 0)
+         CPASSERT(ALLOCATED(bs_env%cfm_mo_coeff_kp))
+         CPASSERT(SIZE(bs_env%cfm_mo_coeff_kp, 1) >= nkp)
+         CALL owned_mo_coefficients(bs_env, bs_env%cfm_mo_coeff_kp(:nkp, :), coefficients)
+      END IF
+
       bs_env%auto_ri%sizes_opt_RI = 0
       DO iatom = 1, natom
          root_rank = MODULO(iatom - 1, bs_env%para_env%num_pe)
@@ -298,7 +327,7 @@ CONTAINS
          M_PQ(:, :) = M_PQ_by_kind(1:nRI_kind, 1:nRI_kind, ikind)
          ! Eqs. (3)-(5): form B^{A,C}, B^{A,X}, and their weighted sum B^A.
          IF (bs_env%do_periodic) THEN
-            CALL compute_B_ij_AA_kaveraged(bs_env, iatom, root_rank, &
+            CALL compute_B_ij_AA_kaveraged(bs_env, iatom, root_rank, coefficients, &
                                            Int_3c(1:nAO_kind, 1:nAO_kind, 1:nRI_kind, ikind), &
                                            M_PQ, B_PQ, target_norm, X_Pi)
          ELSE
@@ -308,8 +337,7 @@ CONTAINS
          END IF
          DEALLOCATE (M_PQ)
          IF (root_rank /= bs_env%para_env%mepos) THEN
-            DEALLOCATE (B_PQ)
-            IF (ALLOCATED(X_Pi)) DEALLOCATE (X_Pi)
+            IF (ALLOCATED(B_PQ)) DEALLOCATE (B_PQ)
             CYCLE
          END IF
          ! Eq. (6): solve B^A U^A = M^A U^A λ^A.
@@ -326,6 +354,7 @@ CONTAINS
          U_Pp_A(1:SIZE(U_Pp_A_atom, 1), 1:SIZE(U_Pp_A_atom, 2), iatom) = U_Pp_A_atom
          DEALLOCATE (U_Pp_A_atom, eigenval, B_PQ)
       END DO
+      IF (ALLOCATED(coefficients)) DEALLOCATE (coefficients)
       CALL bs_env%para_env%sum(bs_env%auto_ri%sizes_opt_RI)
       CALL bs_env%para_env%sum(U_Pp_A)
       CALL bs_env%para_env%sum(eigenval_AA)
@@ -463,6 +492,14 @@ CONTAINS
             'AUTO_RI| Number of automatic RI functions for χ, ε, W:', RI_size_optimized
          WRITE (unit_nr, '(T2,A,T71,F8.1,A)') &
             'AUTO_RI| Total RI basis optimization time:', elapsed, ' s'
+         IF (bs_env%auto_ri%include_empty_empty_products) THEN
+            WRITE (unit_nr, '(A)') ' '
+            WRITE (unit_nr, '(T2,A)') &
+               'AUTO_RI| RT-BSE follows: the RI basis is also optimized for the products', &
+               'AUTO_RI| ψ_a(r) ψ_b(r) of two empty orbitals a, b (BSE screened exchange) up to', &
+               'AUTO_RI| ε_LUMO + window above LUMO, see "Input: AUTO_RI window above LUMO".', &
+               'AUTO_RI| RI basis and GW energies can differ slightly from a GW-only run.'
+         END IF
       END IF
 
       CALL timestop(handle)
@@ -821,6 +858,7 @@ CONTAINS
             block = (indices(i) - 1)/nmode + 1
             sizes_RI_selected(block) = sizes_RI_selected(block) + 1
          END DO
+         CALL complete_degenerate_multiplets(eigenval_by_block, sizes_RI_selected)
       END IF
 
       CALL timestop(handle)
@@ -919,20 +957,23 @@ CONTAINS
 ! **************************************************************************************************
 !> \brief Computes the frontier-exchange contribution B_PQ^X in Eqs. (4) or (11).
 !>
-!>        B_PQ^X = Σ_{n∈W_occ} Σ_i^occ (P|ρ_ni)(ρ_ni|Q).
+!>        B_PQ^X = Σ_{n∈W_occ} Σ_i^occ (P|ρ_ni)(ρ_ni|Q),   W_occ = [ε_HOMO-E_occ, ε_LUMO+E_emp].
 !>
 !> \param Int_3c atom-local or atom-pair three-center integrals (μν|P)
 !> \param C_mu_n molecular-orbital coefficients restricted to the relevant AO rows
 !> \param eigenval_MO molecular-orbital eigenvalues, occupied first, in Hartree
 !> \param homo Last occupied state in this spin channel.
-!> \param occ_energy_window frontier-window extension in Hartree
+!> \param energy_window_below_homo window E_occ below the HOMO in Hartree
+!> \param energy_window_above_lumo window E_emp above the LUMO in Hartree
 !> \param B_PQ unnormalized exchange matrix
 ! **************************************************************************************************
-   SUBROUTINE compute_B_PQ_exchange(Int_3c, C_mu_n, eigenval_MO, homo, occ_energy_window, B_PQ)
+   SUBROUTINE compute_B_PQ_exchange(Int_3c, C_mu_n, eigenval_MO, homo, energy_window_below_homo, &
+                                    energy_window_above_lumo, B_PQ)
       REAL(KIND=dp), CONTIGUOUS, INTENT(IN)              :: Int_3c(:, :, :), C_mu_n(:, :), &
                                                             eigenval_MO(:)
       INTEGER, INTENT(IN)                                :: homo
-      REAL(KIND=dp), INTENT(IN)                          :: occ_energy_window
+      REAL(KIND=dp), INTENT(IN)                          :: energy_window_below_homo, &
+                                                            energy_window_above_lumo
       REAL(KIND=dp), INTENT(OUT)                         :: B_PQ(:, :)
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'compute_B_PQ_exchange'
@@ -949,24 +990,26 @@ CONTAINS
       IF (homo < 1 .OR. homo >= nstates) THEN
          CPABORT("AUTO_RI exchange target requires occupied and empty states")
       END IF
-      IF (.NOT. ieee_is_finite(occ_energy_window) .OR. &
+      IF (.NOT. ieee_is_finite(energy_window_below_homo) .OR. &
+          .NOT. ieee_is_finite(energy_window_above_lumo) .OR. &
           .NOT. ALL(ieee_is_finite(eigenval_MO))) THEN
          CPABORT("AUTO_RI exchange target requires finite input")
       END IF
-      IF (occ_energy_window < 0.0_dp .OR. eigenval_MO(homo + 1) <= eigenval_MO(homo)) THEN
+      IF (energy_window_below_homo < 0.0_dp .OR. energy_window_above_lumo < 0.0_dp .OR. &
+          eigenval_MO(homo + 1) <= eigenval_MO(homo)) THEN
          CPABORT("AUTO_RI exchange target requires a valid frontier window")
       END IF
       nAO = SIZE(C_mu_n, 1)
       CPASSERT(SIZE(C_mu_n, 2) == nstates)
       ALLOCATE (occupied(nAO, nAO), frontier(nAO, nAO), selected(nAO, nstates), source=0.0_dp)
       DO n = 1, nstates
-         IF (eigenval_MO(n) < eigenval_MO(homo) - occ_energy_window .OR. &
-             eigenval_MO(n) > eigenval_MO(homo + 1) + occ_energy_window) CYCLE
+         IF (eigenval_MO(n) < eigenval_MO(homo) - energy_window_below_homo .OR. &
+             eigenval_MO(n) > eigenval_MO(homo + 1) + energy_window_above_lumo) CYCLE
          selected(:, n) = C_mu_n(:, n)
       END DO
       CALL gemm_context%create(LOCAL_GEMM_PU_HOST)
       ! D_μν = Σ_i^occ C_μi C_νi.
-      ! F_μν = Σ_{n: ε_n ∈ [ε_H−E_win,ε_L+E_win]} C_μn C_νn.
+      ! F_μν = Σ_{n: ε_n ∈ [ε_H−E_occ,ε_L+E_emp]} C_μn C_νn.
       CALL gemm_context%gemm('N', 'T', nAO, nAO, homo, 1.0_dp, C_mu_n, nAO, C_mu_n, nAO, &
                              0.0_dp, occupied, nAO)
       CALL gemm_context%gemm('N', 'T', nAO, nAO, nstates, 1.0_dp, selected, nAO, selected, nAO, &
@@ -977,6 +1020,50 @@ CONTAINS
       CALL timestop(handle)
 
    END SUBROUTINE compute_B_PQ_exchange
+
+! **************************************************************************************************
+!> \brief Computes the empty-empty contribution B_PQ^E in Eq. (4a), used when an RT-BSE follows.
+!>
+!>        B_PQ^E = Σ_{a,b∈W_emp} (P|ρ_ab)(ρ_ab|Q),   W_emp = [ε_LUMO, ε_LUMO+E_emp].
+!>
+!> \param Int_3c atom-local three-center integrals (μν|P)
+!> \param C_mu_n molecular-orbital coefficients restricted to the relevant AO rows
+!> \param eigenval_MO molecular-orbital eigenvalues, occupied first, in Hartree
+!> \param homo Last occupied state in this spin channel.
+!> \param energy_window_above_lumo window E_emp above the LUMO in Hartree
+!> \param B_PQ unnormalized empty-empty matrix
+! **************************************************************************************************
+   SUBROUTINE compute_B_PQ_empty_empty(Int_3c, C_mu_n, eigenval_MO, homo, energy_window_above_lumo, B_PQ)
+      REAL(KIND=dp), CONTIGUOUS, INTENT(IN)              :: Int_3c(:, :, :), C_mu_n(:, :), &
+                                                            eigenval_MO(:)
+      INTEGER, INTENT(IN)                                :: homo
+      REAL(KIND=dp), INTENT(IN)                          :: energy_window_above_lumo
+      REAL(KIND=dp), INTENT(OUT)                         :: B_PQ(:, :)
+
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'compute_B_PQ_empty_empty'
+
+      INTEGER                                            :: handle, n_empty, nAO, nstates
+      REAL(KIND=dp), ALLOCATABLE                         :: D_mu_nu_empty(:, :)
+      TYPE(local_gemm_ctxt_type)                         :: gemm_context
+
+      CALL timeset(routineN, handle)
+
+      nstates = SIZE(eigenval_MO)
+      nAO = SIZE(C_mu_n, 1)
+      CPASSERT(SIZE(C_mu_n, 2) == nstates .AND. homo > 0 .AND. homo < nstates)
+      ! The eigenvalues are ascending, so W_emp holds the states homo+1, ..., homo+n_empty.
+      n_empty = COUNT(eigenval_MO(homo + 1:) <= eigenval_MO(homo + 1) + energy_window_above_lumo)
+      ALLOCATE (D_mu_nu_empty(nAO, nAO))
+      ! D_μν = Σ_{a∈W_emp} C_μa C_νa.
+      CALL gemm_context%create(LOCAL_GEMM_PU_HOST)
+      CALL gemm_context%gemm('N', 'T', nAO, nAO, n_empty, 1.0_dp, C_mu_n(:, homo + 1:), nAO, &
+                             C_mu_n(:, homo + 1:), nAO, 0.0_dp, D_mu_nu_empty, nAO)
+      CALL gemm_context%destroy()
+      CALL contract_B_PQ(Int_3c, D_mu_nu_empty, D_mu_nu_empty, B_PQ)
+
+      CALL timestop(handle)
+
+   END SUBROUTINE compute_B_PQ_empty_empty
 
 ! **************************************************************************************************
 !> \brief Contracts AO density matrices and (μν|P) to form B_PQ.
@@ -1030,23 +1117,27 @@ CONTAINS
    END SUBROUTINE contract_B_PQ
 
 ! **************************************************************************************************
-!> \brief Adds separately normalized transition and exchange matrices.
+!> \brief Adds separately normalized transition and exchange matrices, and the empty-empty
+!>        matrix of Eq. (4a) when an RT-BSE follows.
 !> \param X_Pi inverse metric factor, X_Pi X_Qi = M_PQ^+
 !> \param B_PQ_transition transition matrix, replaced by the combined target
 !> \param B_PQ_exchange unnormalized hard-window exchange covariance
 !> \param target_norm number of nonzero normalized terms
+!> \param B_PQ_empty_empty unnormalized empty-empty matrix of Eq. (4a)
 ! **************************************************************************************************
    SUBROUTINE combine_transition_and_exchange_targets( &
-      X_Pi, B_PQ_transition, B_PQ_exchange, target_norm)
+      X_Pi, B_PQ_transition, B_PQ_exchange, target_norm, B_PQ_empty_empty)
       REAL(KIND=dp), CONTIGUOUS, INTENT(IN)              :: X_Pi(:, :)
       REAL(KIND=dp), INTENT(INOUT)                       :: B_PQ_transition(:, :)
       REAL(KIND=dp), CONTIGUOUS, INTENT(IN)              :: B_PQ_exchange(:, :)
       REAL(KIND=dp), INTENT(OUT)                         :: target_norm
+      REAL(KIND=dp), CONTIGUOUS, INTENT(IN), OPTIONAL    :: B_PQ_empty_empty(:, :)
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'combine_transition_and_exchange_targets'
 
       INTEGER                                            :: handle, k
-      REAL(KIND=dp)                                      :: exchange_norm, transition_norm
+      REAL(KIND=dp)                                      :: empty_empty_norm, exchange_norm, &
+                                                            transition_norm
       REAL(KIND=dp), ALLOCATABLE                         :: work(:, :)
 
       CALL timeset(routineN, handle)
@@ -1064,6 +1155,21 @@ CONTAINS
       END DO
       CALL normalize_transition_and_exchange_targets(B_PQ_transition, B_PQ_exchange, &
                                                      transition_norm, exchange_norm, target_norm)
+      IF (PRESENT(B_PQ_empty_empty)) THEN
+         ! B = B + B_ab / Tr(M^+ B_ab), omitted when the trace is zero.
+         work(:, :) = MATMUL(B_PQ_empty_empty, X_Pi)
+         empty_empty_norm = 0.0_dp
+         DO k = 1, SIZE(X_Pi, 2)
+            empty_empty_norm = empty_empty_norm + DOT_PRODUCT(X_Pi(:, k), work(:, k))
+         END DO
+         IF (.NOT. ieee_is_finite(empty_empty_norm) .OR. empty_empty_norm < 0.0_dp) THEN
+            CPABORT("AUTO_RI empty-empty normalization is invalid")
+         END IF
+         IF (empty_empty_norm > 0.0_dp) THEN
+            B_PQ_transition(:, :) = B_PQ_transition + B_PQ_empty_empty/empty_empty_norm
+            target_norm = target_norm + 1.0_dp
+         END IF
+      END IF
 
       CALL timestop(handle)
 
@@ -1110,7 +1216,7 @@ CONTAINS
 ! **************************************************************************************************
 !> \brief Computes the atom-local matrix B_PQ^A in Eqs. (3)-(6).
 !>
-!>        B_PQ^A = B_PQ^{A,C}/N_C^A + B_PQ^{A,X}/N_X^A.
+!>        B_PQ^A = B_PQ^{A,C}/N_C^A + B_PQ^{A,X}/N_X^A [+ B_PQ^{A,E}/N_E^A if an RT-BSE follows].
 !>
 !>        The molecular-orbital coefficient rows belonging to one atom are
 !>        collected on one MPI rank. No global AO-pair matrix is formed.
@@ -1135,7 +1241,8 @@ CONTAINS
       INTEGER                                            :: column, first, handle, i, j, nAO, nRI, &
                                                             nstates, rank, row, spin
       INTEGER, POINTER                                   :: cols(:), rows(:)
-      REAL(KIND=dp), ALLOCATABLE                         :: B_PQ_exchange(:, :), B_PQ_spin(:, :), &
+      REAL(KIND=dp), ALLOCATABLE                         :: B_PQ_empty_empty(:, :), &
+                                                            B_PQ_exchange(:, :), B_PQ_spin(:, :), &
                                                             C_mu_n(:, :), weights(:), X_Pi(:, :)
 
       CALL timeset(routineN, handle)
@@ -1150,6 +1257,9 @@ CONTAINS
       ALLOCATE (C_mu_n(nAO, nstates), weights(nstates), B_PQ_spin(nRI, nRI))
       target_norm = 0.0_dp
       ALLOCATE (B_PQ_exchange(nRI, nRI), source=0.0_dp)
+      IF (bs_env%auto_ri%include_empty_empty_products) THEN
+         ALLOCATE (B_PQ_empty_empty(nRI, nRI), source=0.0_dp)
+      END IF
       DO spin = 1, bs_env%n_spin
          CALL compute_orbital_weights(bs_env%eigenval_scf_Gamma(1:nstates, spin), &
                                       bs_env%n_occ(spin), weights)
@@ -1170,15 +1280,27 @@ CONTAINS
          B_PQ(:, :) = B_PQ + B_PQ_spin
          CALL compute_B_PQ_exchange(Int_3c, C_mu_n, &
                                     bs_env%eigenval_scf_Gamma(1:nstates, spin), &
-                                    bs_env%n_occ(spin), bs_env%auto_ri%occ_energy_window, B_PQ_spin)
+                                    bs_env%n_occ(spin), bs_env%auto_ri%energy_window_below_homo, &
+                                    bs_env%auto_ri%energy_window_above_lumo, B_PQ_spin)
          B_PQ_exchange(:, :) = B_PQ_exchange + B_PQ_spin
+         IF (bs_env%auto_ri%include_empty_empty_products) THEN
+            CALL compute_B_PQ_empty_empty(Int_3c, C_mu_n, bs_env%eigenval_scf_Gamma(1:nstates, spin), &
+                                          bs_env%n_occ(spin), bs_env%auto_ri%energy_window_above_lumo, &
+                                          B_PQ_spin)
+            B_PQ_empty_empty(:, :) = B_PQ_empty_empty + B_PQ_spin
+         END IF
       END DO
       IF (bs_env%para_env%mepos /= root_rank) THEN
          CALL timestop(handle)
          RETURN
       END IF
       CALL compute_reference_M_PQ_inv_factor(M_PQ, X_Pi, rank)
-      CALL combine_transition_and_exchange_targets(X_Pi, B_PQ, B_PQ_exchange, target_norm)
+      IF (bs_env%auto_ri%include_empty_empty_products) THEN
+         CALL combine_transition_and_exchange_targets(X_Pi, B_PQ, B_PQ_exchange, target_norm, &
+                                                      B_PQ_empty_empty)
+      ELSE
+         CALL combine_transition_and_exchange_targets(X_Pi, B_PQ, B_PQ_exchange, target_norm)
+      END IF
       CALL timestop(handle)
 
    END SUBROUTINE compute_B_PQ_AA
@@ -1833,28 +1955,33 @@ CONTAINS
 !> \param bs_env ...
 !> \param iatom ...
 !> \param root_rank ...
+!> \param coefficients MO coefficients for the cyclically owned SCF k points
 !> \param Int_3c ...
 !> \param M_PQ ...
 !> \param B_ij ...
 !> \param target_norm ...
 !> \param X_Pi inverse metric factor defining the orthonormal RI coordinates
 ! **************************************************************************************************
-   SUBROUTINE compute_B_ij_AA_kaveraged(bs_env, iatom, root_rank, Int_3c, M_PQ, &
+   SUBROUTINE compute_B_ij_AA_kaveraged(bs_env, iatom, root_rank, coefficients, Int_3c, M_PQ, &
                                         B_ij, target_norm, X_Pi)
       TYPE(post_scf_bandstructure_type), POINTER         :: bs_env
       INTEGER, INTENT(IN)                                :: iatom, root_rank
+      COMPLEX(KIND=dp), INTENT(IN)                       :: coefficients(:, :, :, :)
       REAL(KIND=dp), CONTIGUOUS, INTENT(IN)              :: Int_3c(:, :, :), M_PQ(:, :)
       REAL(KIND=dp), ALLOCATABLE, INTENT(OUT)            :: B_ij(:, :)
       REAL(KIND=dp), INTENT(OUT)                         :: target_norm
       REAL(KIND=dp), ALLOCATABLE, INTENT(OUT)            :: X_Pi(:, :)
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'compute_B_ij_AA_kaveraged'
+      INTEGER, PARAMETER                                 :: d_empty = 2, d_frontier = 4, d_occ = 1, &
+                                                            d_occ_exchange = 3
 
-      COMPLEX(KIND=dp), ALLOCATABLE                      :: C_mu_n(:, :), D_empty(:, :), &
-                                                            D_frontier(:, :), D_occ(:, :), &
-                                                            D_occ_exchange(:, :)
-      INTEGER                                            :: first, handle, i, ikp, ispin, nAO, nRI, &
+      COMPLEX(KIND=dp), ALLOCATABLE, TARGET              :: density(:, :, :)
+      COMPLEX(KIND=dp), CONTIGUOUS, POINTER              :: density_buffer(:, :)
+      INTEGER                                            :: first, handle, i, ikp, ikp_local, ispin, &
+                                                            last, my_rank, n_ao, n_rank, n_ri, &
                                                             nstates, rank
+      LOGICAL                                            :: on_owner
       REAL(KIND=dp)                                      :: CBM, E_F, exchange_norm, &
                                                             transition_norm, VBM, weight
       REAL(KIND=dp), ALLOCATABLE                         :: B_exchange(:, :), B_spin(:, :), &
@@ -1863,36 +1990,33 @@ CONTAINS
 
       CALL timeset(routineN, handle)
 
-      CPASSERT(ALLOCATED(bs_env%cfm_mo_coeff_kp))
       CPASSERT(ALLOCATED(bs_env%eigenval_scf))
       CPASSERT(ASSOCIATED(bs_env%kpoints_scf_desymm))
-      CPASSERT(bs_env%nkp_scf_desymm > 0)
-      CPASSERT(SIZE(bs_env%cfm_mo_coeff_kp, 1) >= bs_env%nkp_scf_desymm)
       CPASSERT(SIZE(bs_env%eigenval_scf, 2) >= bs_env%nkp_scf_desymm)
 
-      nAO = bs_env%sizes_AO(iatom)
-      nRI = bs_env%auto_ri%sizes_ref_RI(iatom)
+      n_ao = bs_env%sizes_AO(iatom)
+      n_ri = bs_env%auto_ri%sizes_ref_RI(iatom)
       nstates = bs_env%n_mo_retained
       CPASSERT(nstates > 0 .AND. nstates <= SIZE(bs_env%eigenval_scf, 1))
+      CPASSERT(nstates <= SIZE(coefficients, 2))
       CPASSERT(ALL(bs_env%n_occ(1:bs_env%n_spin) > 0))
       CPASSERT(ALL(bs_env%n_occ(1:bs_env%n_spin) < nstates))
       first = 1 + SUM(bs_env%sizes_AO(:iatom - 1))
-      CALL compute_reference_M_PQ_inv_factor(M_PQ, X_Pi, rank)
-      ALLOCATE (Int_3c_metric(nAO, nAO, rank))
-      Int_3c_metric(:, :, :) = RESHAPE(MATMUL(RESHAPE(Int_3c, [nAO*nAO, nRI]), X_Pi), [nAO, nAO, rank])
-      ALLOCATE (B_ij(rank, rank), source=0.0_dp)
-      ALLOCATE (B_exchange(rank, rank), B_spin(rank, rank), B_transition(rank, rank), &
-                C_mu_n(nAO, nstates), weights(nstates), &
-                D_empty(nAO, nAO), D_frontier(nAO, nAO), &
-                D_occ(nAO, nAO), D_occ_exchange(nAO, nAO))
-      B_exchange = 0.0_dp
-      B_transition = 0.0_dp
+      last = first + n_ao - 1
+      my_rank = bs_env%para_env%mepos
+      n_rank = bs_env%para_env%num_pe
+      on_owner = my_rank == root_rank
+      IF (on_owner) THEN
+         CALL compute_reference_M_PQ_inv_factor(M_PQ, X_Pi, rank)
+         ALLOCATE (Int_3c_metric(n_ao, n_ao, rank))
+         Int_3c_metric(:, :, :) = RESHAPE(MATMUL(RESHAPE(Int_3c, [n_ao*n_ao, n_ri]), X_Pi), [n_ao, n_ao, rank])
+         ALLOCATE (B_ij(rank, rank), B_exchange(rank, rank), B_spin(rank, rank), B_transition(rank, rank), SOURCE=0.0_dp)
+      END IF
+      ALLOCATE (density(n_ao, n_ao, 4), weights(nstates))
+      density_buffer(1:n_ao, 1:4*n_ao) => density
 
       DO ispin = 1, bs_env%n_spin
-         D_empty = z_zero
-         D_frontier = z_zero
-         D_occ = z_zero
-         D_occ_exchange = z_zero
+         density(:, :, :) = z_zero
          VBM = MAXVAL(bs_env%eigenval_scf(bs_env%n_occ(ispin), 1:bs_env%nkp_scf_desymm, ispin))
          CBM = MINVAL(bs_env%eigenval_scf(bs_env%n_occ(ispin) + 1, 1:bs_env%nkp_scf_desymm, ispin))
          IF (.NOT. ieee_is_finite(VBM) .OR. .NOT. ieee_is_finite(CBM) .OR. CBM <= VBM) THEN
@@ -1900,36 +2024,33 @@ CONTAINS
          END IF
          E_F = 0.5_dp*(VBM + CBM)
 
-         DO ikp = 1, bs_env%nkp_scf_desymm
-            CALL cp_cfm_get_submatrix(bs_env%cfm_mo_coeff_kp(ikp, ispin), C_mu_n, &
-                                      start_row=first, n_rows=nAO, n_cols=nstates)
-            IF (bs_env%para_env%mepos == root_rank) THEN
-               weights(:) = 1.0_dp/ABS(bs_env%eigenval_scf(1:nstates, ikp, ispin) - E_F)
-               weight = bs_env%kpoints_scf_desymm%wkp(ikp)
-               CALL accumulate_AA_density_matrices( &
-                  C_mu_n, bs_env%eigenval_scf(1:nstates, ikp, ispin), &
-                  weights, bs_env%n_occ(ispin), weight, VBM, CBM, &
-                  bs_env%auto_ri%occ_energy_window, &
-                  D_occ, D_empty, D_occ_exchange, D_frontier)
-            END IF
+         DO ikp_local = 1, SIZE(coefficients, 3)
+            ikp = (ikp_local - 1)*n_rank + my_rank + 1
+            weights(:) = 1.0_dp/ABS(bs_env%eigenval_scf(1:nstates, ikp, ispin) - E_F)
+            weight = bs_env%kpoints_scf_desymm%wkp(ikp)
+            CALL accumulate_AA_density_matrices( &
+               coefficients(first:last, :nstates, ikp_local, ispin), bs_env%eigenval_scf(1:nstates, ikp, ispin), &
+               weights, bs_env%n_occ(ispin), weight, VBM, CBM, bs_env%auto_ri%energy_window_below_homo, &
+               bs_env%auto_ri%energy_window_above_lumo, density(:, :, d_occ), density(:, :, d_empty), &
+               density(:, :, d_occ_exchange), density(:, :, d_frontier))
          END DO
-         IF (bs_env%para_env%mepos == root_rank) THEN
-            CALL contract_B_PQ_density(Int_3c_metric, D_empty, D_occ, B_spin)
+         ! Sum both densities over k before forming the bilinear target on the atom owner.
+         IF (n_rank > 1) CALL bs_env%para_env%sum(density_buffer, root_rank)
+         IF (on_owner) THEN
+            CALL contract_B_PQ_density(Int_3c_metric, density(:, :, d_empty), density(:, :, d_occ), B_spin)
             B_transition(:, :) = B_transition + B_spin
-            CALL contract_B_PQ_density(Int_3c_metric, D_frontier, D_occ_exchange, B_spin)
+            CALL contract_B_PQ_density(Int_3c_metric, density(:, :, d_frontier), density(:, :, d_occ_exchange), B_spin)
             B_exchange(:, :) = B_exchange + B_spin
          END IF
       END DO
 
-      IF (bs_env%para_env%mepos == root_rank) THEN
+      IF (on_owner) THEN
          transition_norm = SUM([(B_transition(i, i), i=1, rank)])
          exchange_norm = SUM([(B_exchange(i, i), i=1, rank)])
          CALL normalize_transition_and_exchange_targets(B_transition, B_exchange, &
                                                         transition_norm, exchange_norm, target_norm)
          B_ij(:, :) = B_transition
       END IF
-      DEALLOCATE (B_exchange, B_spin, B_transition, C_mu_n, weights, &
-                  D_empty, D_frontier, D_occ, D_occ_exchange)
       CALL timestop(handle)
 
    END SUBROUTINE compute_B_ij_AA_kaveraged
@@ -1943,19 +2064,21 @@ CONTAINS
 !> \param wk ...
 !> \param VBM ...
 !> \param CBM ...
-!> \param energy_window ...
+!> \param energy_window_below_vbm ...
+!> \param energy_window_above_cbm ...
 !> \param D_occ ...
 !> \param D_empty ...
 !> \param D_occ_exchange ...
 !> \param D_frontier ...
 ! **************************************************************************************************
    SUBROUTINE accumulate_AA_density_matrices(C_mu_n, eigenval, weights, homo, wk, VBM, CBM, &
-                                             energy_window, D_occ, D_empty, D_occ_exchange, &
-                                             D_frontier)
+                                             energy_window_below_vbm, energy_window_above_cbm, D_occ, &
+                                             D_empty, D_occ_exchange, D_frontier)
       COMPLEX(KIND=dp), INTENT(IN)                       :: C_mu_n(:, :)
       REAL(KIND=dp), INTENT(IN)                          :: eigenval(:), weights(:)
       INTEGER, INTENT(IN)                                :: homo
-      REAL(KIND=dp), INTENT(IN)                          :: wk, VBM, CBM, energy_window
+      REAL(KIND=dp), INTENT(IN)                          :: wk, VBM, CBM, energy_window_below_vbm, &
+                                                            energy_window_above_cbm
       COMPLEX(KIND=dp), INTENT(INOUT)                    :: D_occ(:, :), D_empty(:, :), &
                                                             D_occ_exchange(:, :), D_frontier(:, :)
 
@@ -1972,8 +2095,8 @@ CONTAINS
                ELSE
                   D_empty(imu, inu) = D_empty(imu, inu) + weights(imode)*product
                END IF
-               IF (eigenval(imode) >= VBM - energy_window .AND. &
-                   eigenval(imode) <= CBM + energy_window) THEN
+               IF (eigenval(imode) >= VBM - energy_window_below_vbm .AND. &
+                   eigenval(imode) <= CBM + energy_window_above_cbm) THEN
                   D_frontier(imu, inu) = D_frontier(imu, inu) + product
                END IF
             END DO
@@ -2227,10 +2350,49 @@ CONTAINS
                CPASSERT(remaining == 0)
             END IF
          END DO
+         CALL complete_degenerate_multiplets(eigenval_by_block, sizes_RI_selected)
       END IF
 
       CALL timestop(handle)
 
    END SUBROUTINE select_RI_sizes_periodic
+
+! **************************************************************************************************
+!> \brief Extends the selected sizes such that no degenerate multiplet is split: a block also takes
+!>        its next mode while that eigenvalue equals the smallest selected eigenvalue of any block
+!>        within degenerate_eigenval_tolerance. A split multiplet would make the RI basis depend on
+!>        the arbitrary eigenvectors inside the multiplet and break the symmetry between equivalent
+!>        atoms.
+!> \param eigenval_by_block descending eigenvalues; zero pads unavailable modes
+!> \param sizes_RI_selected number of modes selected from each block, extended on return
+! **************************************************************************************************
+   SUBROUTINE complete_degenerate_multiplets(eigenval_by_block, sizes_RI_selected)
+      REAL(KIND=dp), INTENT(IN)                          :: eigenval_by_block(:, :)
+      INTEGER, INTENT(INOUT)                             :: sizes_RI_selected(:)
+
+      INTEGER                                            :: iblock, jblock
+      LOGICAL                                            :: extended
+      REAL(KIND=dp)                                      :: next_eigenval, smallest_selected
+
+      extended = .TRUE.
+      DO WHILE (extended)
+         extended = .FALSE.
+         DO iblock = 1, SIZE(sizes_RI_selected)
+            IF (sizes_RI_selected(iblock) >= SIZE(eigenval_by_block, 1)) CYCLE
+            next_eigenval = eigenval_by_block(sizes_RI_selected(iblock) + 1, iblock)
+            IF (next_eigenval <= 0.0_dp) CYCLE
+            DO jblock = 1, SIZE(sizes_RI_selected)
+               IF (sizes_RI_selected(jblock) == 0) CYCLE
+               smallest_selected = eigenval_by_block(sizes_RI_selected(jblock), jblock)
+               IF (ABS(next_eigenval - smallest_selected) <= degenerate_eigenval_tolerance*smallest_selected) THEN
+                  sizes_RI_selected(iblock) = sizes_RI_selected(iblock) + 1
+                  extended = .TRUE.
+                  EXIT
+               END IF
+            END DO
+         END DO
+      END DO
+
+   END SUBROUTINE complete_degenerate_multiplets
 
 END MODULE gw_auto_ri_generate_RI_basis

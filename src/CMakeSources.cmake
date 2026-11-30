@@ -51,6 +51,21 @@ list(
   atoms_input.F
   atom_types.F
   pseudopotentials/upf_types.F
+  aobasis/gaussian_basis_fields.F
+  pseudopotentials/upf_core.F
+  pseudopotentials/upf_inverse.F
+  pseudopotentials/upf_inverse_quadrature.F
+  pseudopotentials/upf_radial_fields.F
+  pseudopotentials/uspp_augmentation.F
+  qs_upf_inverse.F
+  qs_upf_inverse_augmentation.F
+  qs_upf_inverse_core.F
+  qs_upf_inverse_forces.F
+  qs_upf_inverse_grid.F
+  qs_upf_inverse_scf.F
+  qs_upf_inverse_types.F
+  qs_uspp_methods.F
+  qs_uspp_types.F
   pseudopotentials/atom_upf.F
   pseudopotentials/upf_projector_integrals.F
   pseudopotentials/upf_local_integrals.F
@@ -182,6 +197,9 @@ list(
   farming_types.F
   fde_main.F
   fde_methods.F
+  fft/fft_api.F
+  fft/fft_gpu.F
+  fft/fft_tools.F
   fist_efield_methods.F
   fist_efield_types.F
   fist_energy_types.F
@@ -250,8 +268,10 @@ list(
   ri_rs_setup.F
   ri_rs_types.F
   ri_rs_utils.F
-  ri_rs_kp_fitting.F
-  ri_rs_kp_integrals.F
+  ri_rs_kp_compute_d_lP.F
+  ri_rs_kp_compute_d_lP_analytic.F
+  ri_rs_kp_compute_d_lP_numeric.F
+  ri_rs_kp_compute_Z_lP.F
   ri_rs_kp_types.F
   ri_rs_fitting.F
   ri_rs_matrices.F
@@ -288,7 +308,6 @@ list(
   input_cp2k_binary_restarts.F
   input_cp2k_check.F
   input_cp2k_colvar.F
-  input_cp2k_constraints.F
   input_cp2k_dft.F
   input_cp2k_harris.F
   input_cp2k_print_dft.F
@@ -307,7 +326,6 @@ list(
   input_cp2k_fde.F
   input_cp2k_field.F
   input_cp2k_force_eval.F
-  input_cp2k_free_energy.F
   input_cp2k_global.F
   input_cp2k_hfx.F
   input_cp2k_kpoints.F
@@ -315,9 +333,7 @@ list(
   input_cp2k_ls.F
   input_cp2k_mixed.F
   input_cp2k_mm.F
-  input_cp2k_motion_print.F
   input_cp2k_mp2.F
-  input_cp2k_neb.F
   input_cp2k_negf.F
   input_cp2k_nnp.F
   input_cp2k_poisson.F
@@ -328,11 +344,11 @@ list(
   input_cp2k_read.F
   input_cp2k_resp.F
   input_cp2k_restarts_util.F
+  input_cp2k_ri_rs.F
   input_cp2k_rsgrid.F
   input_cp2k_skala.F
   input_cp2k_subsys.F
   input_cp2k_smeagol.F
-  input_cp2k_thermostats.F
   input_cp2k_transport.F
   input_cp2k_voronoi.F
   input_cp2k_xc.F
@@ -669,6 +685,7 @@ list(
   qs_interactions.F
   qs_kernel_methods.F
   qs_kernel_types.F
+  qs_ionic_charge.F
   qs_kind_types.F
   qs_kinetic.F
   qs_kpoint_operators.F
@@ -849,6 +866,7 @@ list(
   rpa_gw_static_cohsex.F
   rpa_im_time.F
   rpa_main.F
+  rpa_ri_rs.F
   rpa_sigma_functional.F
   rpa_rse.F
   rpa_im_time_force_types.F
@@ -1207,6 +1225,8 @@ list(
   motion/dimer_methods.F
   motion/dimer_types.F
   motion/dimer_utils.F
+  motion/fire_minimizer.F
+  motion/fire_optimizer.F
   motion/free_energy_methods.F
   motion/geo_opt.F
   motion/glbopt_callback.F
@@ -1221,8 +1241,15 @@ list(
   motion/helium_sampling.F
   motion/helium_types.F
   motion/helium_worm.F
+  motion/input_cp2k_constraints.F
+  motion/input_cp2k_fire.F
+  motion/input_cp2k_free_energy.F
   motion/input_cp2k_md.F
+  motion/input_cp2k_motion.F
+  motion/input_cp2k_motion_print.F
+  motion/input_cp2k_neb.F
   motion/input_cp2k_restarts.F
+  motion/input_cp2k_thermostats.F
   motion/input_cp2k_vib.F
   motion/integrator.F
   motion/integrator_utils.F
@@ -1314,13 +1341,6 @@ list(
   pw_env_methods.F
   pw_env/pw_env_types.F
   pw_env/rs_pw_interface.F
-  pw/fft/fft_kinds.F
-  pw/fft/fft_lib.F
-  pw/fft/fft_plan.F
-  pw/fft/fftsg_lib.F
-  pw/fft/fftw3_lib.F
-  pw/fft/mltfftsg_tools.F
-  pw/fft_tools.F
   pw/lazy.F
   pw/mt_util.F
   pw_poisson_read_input.F
@@ -1333,10 +1353,8 @@ list(
   pw/ps_wavelet_types.F
   pw/ps_wavelet_util.F
   pw/pw_copy_all.F
-  pw/pw_fpga.F
   pw/pw_grid_info.F
   pw/pw_grids.F
-  pw/pw_gpu.F
   pw/pw_grid_types.F
   pw/pw_methods.F
   pw/pw_poisson_methods.F
@@ -1358,14 +1376,8 @@ list(
   shg_int/generic_shg_integrals_init.F
   shg_int/s_contract_shg.F)
 
-list(
-  APPEND
-  CP2K_SRCS_F
-  start/cp2k_runs.F
-  start/cp2k_shell.F
-  start/input_cp2k.F
-  start/input_cp2k_motion.F
-  start/libcp2k.F)
+list(APPEND CP2K_SRCS_F start/cp2k_runs.F start/cp2k_shell.F start/input_cp2k.F
+     start/libcp2k.F)
 
 list(
   APPEND
@@ -1532,6 +1544,7 @@ list(
   libint_c_api.c
   sockets.c
   base/machine_cpuid.c
+  base/machine_memory.c
   base/openmp_trace.c
   base/openmp_trace.c
   common/cp_data_dir.c)
@@ -1600,6 +1613,9 @@ set(CP2K_DBM_SRCS_C
     dbm/dbm_multiply_cpu.c
     dbm/dbm_shard.c)
 
+set(CP2K_FFT_SRCS_C fft/fft_api_F.c fft/fft_lib.c fft/fft_lib_fftw.c
+                    fft/fft_lib_test.c fft/fft_timer.c fft/gpu/fft_gpu.c)
+
 set(CP2K_GRID_SRCS_C
     grid/common/grid_basis_set.c
     grid/common/grid_library.c
@@ -1624,9 +1640,6 @@ set(CP2K_GRID_SRCS_C
     grid/cpu/grid_cpu_task_list.c
     grid/grid_replay.c)
 
-set(CP2K_FPGA_SRC_C pw/fpga/fft_fpga.c pw/fpga/opencl_utils.c)
-set(CP2K_PW_SRCS_C pw/gpu/pw_gpu_internal.c)
-
 # GPU source lists.
 set(CP2K_GRID_SRCS_GPU
     grid/gpu/grid_gpu_collocate.cu grid/gpu/grid_gpu_integrate.cu
@@ -1635,7 +1648,7 @@ set(CP2K_GRID_SRCS_GPU
 set(CP2K_DBM_SRCS_GPU dbm/dbm_multiply_gpu_kernel.cu)
 set(CP2K_DBM_SRCS_GPU_C dbm/dbm_multiply_opencl.c dbm/dbm_multiply_gpu.c)
 
-set(CP2K_PW_SRCS_GPU pw/gpu/pw_gpu_kernels.cu)
+set(CP2K_FFT_SRCS_GPU fft/gpu/fft_gpu_kernels.cu)
 
 set(CP2K_NNP_SRCS_GPU nnp/gpu/nnp_gpu_acsf.cu nnp/gpu/nnp_gpu_scatter.cu
                       nnp/gpu/nnp_gpu_walk.cu nnp/gpu/nnp_gpu_nn.cu)
@@ -1643,7 +1656,7 @@ set(CP2K_NNP_SRCS_GPU_C nnp/gpu/nnp_gpu_state.c)
 
 # Standalone programs and unit tests.
 set(CP2K_PROGS_C
-    grid/grid_miniapp.c;grid/grid_unittest.c;dbm/dbm_miniapp.c;start/libcp2k_unittest.c
+    grid/grid_miniapp.c;grid/grid_unittest.c;dbm/dbm_miniapp.c;start/libcp2k_unittest.c;fft/fft_unittest.c;
 )
 set(CP2K_PROGS_F
     aobasis/orbital_transformation_matrices_unittest.F
@@ -1653,12 +1666,14 @@ set(CP2K_PROGS_F
     common/gemm_square_unittest.F
     common/memory_utilities_unittest.F
     common/parallel_rng_types_unittest.F
+    pseudopotentials/upf_inverse_unittest.F
     pseudopotentials/atom_upf_unittest.F
     xc/xc_semilocal_unittest.F
     pseudopotentials/upf_projector_integrals_unittest.F
     pseudopotentials/upf_local_integrals_unittest.F
     gapw_unittest.F
     kpoint_lattice_fft_unittest.F
+    fft/fft_api_unittest.F
     kpoint_smearing_unittest.F
     motion/cell_opt_utils_unittest.F
     topology_wilson_unittest.F
