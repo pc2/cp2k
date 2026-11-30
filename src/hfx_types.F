@@ -1829,10 +1829,10 @@ CONTAINS
 ! **************************************************************************************************
 !> \brief - This routine allocates and initializes hfx_libheric_basis_parameter types, i.e.
 !>          hfx_basis_parameter types constraint to a specific angular momentum l
-!> \param basis_parameter - contains the basis sets used to construct hfx_libheric_basis_parameter
-!> \param basis_parameter_l - ...
-!> \param l_max - maximum angular momentum to consider
-!> \param eps_pgf_orb - needed to reinitialize radii
+!> \param basis_parameter contains the basis sets used to construct hfx_libheric_basis_parameter
+!> \param basis_parameter_l libheric basis sets (one per angular momentum and atom kind)
+!> \param l_max maximum angular momentum to consider
+!> \param eps_pgf_orb needed to reinitialize radii
 !> \par History
 !>      09.2026 created [Johannes Menzel]
 !> \author Johannes Menzel
@@ -1981,7 +1981,7 @@ CONTAINS
 
 ! **************************************************************************************************
 !> \brief Deallocate all basis_sets
-!> \param basis_parameter_l - all basis sets to deallocate
+!> \param basis_parameter_l all libheric basis sets to deallocate
 ! **************************************************************************************************
    SUBROUTINE hfx_libheric_free_basis_types(basis_parameter_l)
       TYPE(hfx_libheric_basis_type), ALLOCATABLE, &

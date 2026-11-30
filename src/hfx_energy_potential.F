@@ -38,6 +38,7 @@ MODULE hfx_energy_potential
                            dbcsr_p_type, &
                            dbcsr_type_antisymmetric, &
                            dbcsr_dot_threadsafe
+   USE cp_dbcsr_contrib, ONLY: dbcsr_dot
    USE four_center_integral_methods, ONLY: coulomb4
    USE hfx_communication, ONLY: distribute_ks_matrix, &
                                 get_atomic_block_maps, &
@@ -51,13 +52,7 @@ MODULE hfx_energy_potential
                                       hfx_reset_cache_and_container
    USE hfx_contract_block, ONLY: contract_block
    USE hfx_helpers, ONLY: hfx_libheric_idx_to_quartet_class, &
-                          hfx_qdump_finalize, &
-                          hfx_qdump_image, &
-                          hfx_qdump_member, &
-                          hfx_qdump_open, &
-                          hfx_qdump_probe_admit, &
-                          hfx_qdump_probe_visit, &
-                          hfx_qdump_record
+                          hfx_libheric_quartet_class_to_idx
    USE hfx_libheric_wrapper, ONLY: hfx_libheric_acc_device, &
                                    hfx_libheric_acc_kind, &
                                    hfx_libheric_accelerator_context, &
@@ -96,8 +91,8 @@ MODULE hfx_energy_potential
                                     calc_screening_functions, &
                                     update_pmax_mat
    USE hfx_types, ONLY: &
-      alloc_containers, dealloc_containers, hfx_basis_info_type, hfx_basis_type, hfx_cache_type, &
-      hfx_cell_type, hfx_container_type, hfx_create_neighbor_cells, hfx_distribution, &
+      alloc_containers, dealloc_containers, hfx_basis_info_type, hfx_basis_type, hfx_block_range_type, &
+      hfx_cache_type, hfx_cell_type, hfx_container_type, hfx_create_neighbor_cells, hfx_distribution, &
       hfx_general_type, hfx_init_container, hfx_libheric_basis_type, hfx_libheric_cell_type, &
       hfx_libheric_create_basis_types, hfx_libheric_free_basis_types, &
       hfx_libheric_sorted_cells_from_hfx_cells, &
@@ -298,6 +293,13 @@ CONTAINS
       logical :: cp2k_was_compiled_with_cuda_offload, cp2k_was_compiled_with_libint
       logical :: cp2k_was_compiled_with_libGint
 
+      IF (x_data(irep, 1)%general_parameter%hfx_library == hfx_library_is_libheric) THEN
+         CALL hfx_libheric_integrate_four_center(qs_env, x_data(irep, 1), ks_matrix, ehfx, rho_ao, &
+                                                 hfx_section, para_env, geometry_did_change, irep, &
+                                                 distribute_fock_matrix, ispin, nspins)
+         RETURN
+      END IF
+
       NULLIFY (dft_control, matrix_ks_aux_fit_hfx)
 
       CALL timeset(routineN, handle)
@@ -316,11 +318,6 @@ CONTAINS
       is_anti_symmetric = dbcsr_get_matrix_type(rho_ao(1, 1)%matrix) == dbcsr_type_antisymmetric
 
       iw = -1
-
-      ! DELETE-BEFORE-PULL-REQUEST: quartet recorder, opened here (outside the parallel region) and
-      ! frozen after the first call. Run the same deck with HFX_LIBRARY libint and with libheric and
-      ! one file per rank: merge the -pNNN files of each side before comparing.
-      CALL hfx_qdump_open("qdump-libint", para_env%mepos)
 
       IF (my_geo_change) THEN
          CALL m_memory(memsize_before)
@@ -513,14 +510,6 @@ CONTAINS
       nprim_ints = 0_int_8
       neris_tmp = 0_int_8
       max_val_memory = 1_int_8
-
-      ! DELETE-BEFORE-PULL-REQUEST (basis-verify): tripwire for undispatched call sites. This is the
-      ! libint/libGint reference routine, so reaching it with libheric selected means the caller has no
-      ! hfx_libheric_integrate_four_center dispatch. The flags set below cover only libint, libGint and
-      ! both, so without this abort the engine is never chosen and exchange comes out silently as zero.
-      IF (general_parameter%hfx_library == hfx_library_is_libheric) THEN
-         CPABORT("libheric reached the libint/libGint reference - no dispatch at this call site")
-      END IF
 
       ! Set the integral engine
       IF (general_parameter%hfx_library == hfx_library_is_libint) THEN
@@ -1681,8 +1670,7 @@ CONTAINS
                                             sphi_c_ext_set, &
                                             sphi_d_ext_set, &
                                             ee_work2, ee_buffer1, ee_buffer2, ee_primitives_tmp, &
-                                            nimages, do_periodic, &
-                                            [iatom, jatom, katom, latom, iset, jset, kset, lset])
+                                            nimages, do_periodic)
 
                               nints = nsgfa(iset)*nsgfb(jset)*nsgfc(kset)*nsgfd(lset)
                               neris_total = neris_total + nints
@@ -2357,9 +2345,6 @@ CONTAINS
 !$OMP BARRIER
 !$OMP END PARALLEL
 
-      ! DELETE-BEFORE-PULL-REQUEST: freeze the quartet recorder after the first call.
-      CALL hfx_qdump_finalize()
-
       CALL timestop(handle)
    END SUBROUTINE integrate_four_center
 
@@ -2425,6 +2410,14 @@ CONTAINS
 !> \param atomic_offset_bc ...
 !> \param atomic_offset_ad ...
 !> \param atomic_offset_ac ...
+!> \param nsgfa number of contracted spherical GTOs that belong to iset of iatom (defaults to ma_max)
+!> \param nsgfb number of contracted spherical GTOs that belong to jset of jatom (defaults to mb_max)
+!> \param nsgfc number of contracted spherical GTOs that belong to kset of katom (defaults to mc_max)
+!> \param nsgfd number of contracted spherical GTOs that belong to lset of latom (defaults to md_max)
+!> \param a_shell_offset offset of ishl block in iset (defaults to 0)
+!> \param b_shell_offset offset of jshl block in jset (defaults to 0)
+!> \param c_shell_offset offset of kshl block in kset (defaults to 0)
+!> \param d_shell_offset offset of lshl block in lset (defaults to 0)
 !> \par History
 !>      03.2009 created [Manuel Guidon]
 !> \author Manuel Guidon
@@ -2436,7 +2429,8 @@ CONTAINS
                                  iatom, jatom, katom, latom, &
                                  iset, jset, kset, lset, offset_bd_set, offset_bc_set, offset_ad_set, &
                                  offset_ac_set, atomic_offset_bd, atomic_offset_bc, atomic_offset_ad, &
-                                 atomic_offset_ac)
+                                 atomic_offset_ac, nsgfa, nsgfb, nsgfc, nsgfd, &
+                                 a_shell_offset, b_shell_offset, c_shell_offset, d_shell_offset)
 
       INTEGER, INTENT(IN)                                :: ma_max, mb_max, mc_max, md_max
       REAL(dp), INTENT(IN)                               :: fac, symm_fac
@@ -2451,100 +2445,125 @@ CONTAINS
                                                             offset_ad_set, offset_ac_set
       INTEGER, INTENT(IN)                                :: atomic_offset_bd, atomic_offset_bc, &
                                                             atomic_offset_ad, atomic_offset_ac
+      INTEGER, INTENT(IN), OPTIONAL                      :: nsgfa, nsgfb, nsgfc, nsgfd
+      INTEGER, INTENT(IN), OPTIONAL                      :: a_shell_offset, b_shell_offset, &
+                                                            c_shell_offset, d_shell_offset
 
       INTEGER                                            :: i, j, ma, mb, mc, md, offset_ac, &
                                                             offset_ad, offset_bc, offset_bd
+      INTEGER                                            :: na, nb, nc, nd, oa, ob, oc, od
       REAL(dp)                                           :: ki
+
+      na = ma_max
+      oa = 0
+      IF (PRESENT(nsgfa)) na = nsgfa
+      IF (PRESENT(a_shell_offset)) oa = a_shell_offset
+      nb = mb_max
+      ob = 0
+      IF (PRESENT(nsgfb)) nb = nsgfb
+      IF (PRESENT(b_shell_offset)) ob = b_shell_offset
+      nc = mc_max
+      oc = 0
+      IF (PRESENT(nsgfc)) nc = nsgfc
+      IF (PRESENT(c_shell_offset)) oc = c_shell_offset
+      nd = md_max
+      od = 0
+      IF (PRESENT(nsgfd)) nd = nsgfd
+      IF (PRESENT(d_shell_offset)) od = d_shell_offset
 
       IF (jatom >= latom) THEN
          i = 1
          offset_bd = offset_bd_set(jset, lset) + atomic_offset_bd - 1
-         j = offset_bd
+         j = offset_bd + ob + od*nb
          DO md = 1, md_max
             DO mb = 1, mb_max
                pbd(i) = density(j)
                i = i + 1
                j = j + 1
             END DO
+            j = j + nb - mb_max
          END DO
       ELSE
          i = 1
          offset_bd = offset_bd_set(lset, jset) + atomic_offset_bd - 1
          DO md = 1, md_max
-            j = offset_bd + md - 1
+            j = offset_bd + od + md - 1 + ob*nd
             DO mb = 1, mb_max
                pbd(i) = density(j)
                i = i + 1
-               j = j + md_max
+               j = j + nd
             END DO
          END DO
       END IF
       IF (jatom >= katom) THEN
          i = 1
          offset_bc = offset_bc_set(jset, kset) + atomic_offset_bc - 1
-         j = offset_bc
+         j = offset_bc + ob + oc*nb
          DO mc = 1, mc_max
             DO mb = 1, mb_max
                pbc(i) = density(j)
                i = i + 1
                j = j + 1
             END DO
+            j = j + nb - mb_max
          END DO
       ELSE
          i = 1
          offset_bc = offset_bc_set(kset, jset) + atomic_offset_bc - 1
          DO mc = 1, mc_max
-            j = offset_bc + mc - 1
+            j = offset_bc + oc + mc - 1 + ob*nc
             DO mb = 1, mb_max
                pbc(i) = density(j)
                i = i + 1
-               j = j + mc_max
+               j = j + nc
             END DO
          END DO
       END IF
       IF (iatom >= latom) THEN
          i = 1
          offset_ad = offset_ad_set(iset, lset) + atomic_offset_ad - 1
-         j = offset_ad
+         j = offset_ad + oa + od*na
          DO md = 1, md_max
             DO ma = 1, ma_max
                pad(i) = density(j)
                i = i + 1
                j = j + 1
             END DO
+            j = j + na - ma_max
          END DO
       ELSE
          i = 1
          offset_ad = offset_ad_set(lset, iset) + atomic_offset_ad - 1
          DO md = 1, md_max
-            j = offset_ad + md - 1
+            j = offset_ad + od + md - 1 + oa*nd
             DO ma = 1, ma_max
                pad(i) = density(j)
                i = i + 1
-               j = j + md_max
+               j = j + nd
             END DO
          END DO
       END IF
       IF (iatom >= katom) THEN
          i = 1
          offset_ac = offset_ac_set(iset, kset) + atomic_offset_ac - 1
-         j = offset_ac
+         j = offset_ac + oa + oc*na
          DO mc = 1, mc_max
             DO ma = 1, ma_max
                pac(i) = density(j)
                i = i + 1
                j = j + 1
             END DO
+            j = j + na - ma_max
          END DO
       ELSE
          i = 1
          offset_ac = offset_ac_set(kset, iset) + atomic_offset_ac - 1
          DO mc = 1, mc_max
-            j = offset_ac + mc - 1
+            j = offset_ac + oc + mc - 1 + oa*nc
             DO ma = 1, ma_max
                pac(i) = density(j)
                i = i + 1
-               j = j + mc_max
+               j = j + nc
             END DO
          END DO
       END IF
@@ -2552,7 +2571,7 @@ CONTAINS
       CALL contract_block(ma_max, mb_max, mc_max, md_max, kbd, kbc, kad, kac, pbd, pbc, pad, pac, prim, fac*symm_fac)
       IF (jatom >= latom) THEN
          i = 1
-         j = offset_bd
+         j = offset_bd + ob + od*nb
          DO md = 1, md_max
             DO mb = 1, mb_max
                ki = kbd(i)
@@ -2561,23 +2580,24 @@ CONTAINS
                i = i + 1
                j = j + 1
             END DO
+            j = j + nb - mb_max
          END DO
       ELSE
          i = 1
          DO md = 1, md_max
-            j = offset_bd + md - 1
+            j = offset_bd + od + md - 1 + ob*nd
             DO mb = 1, mb_max
                ki = kbd(i)
 !$OMP           ATOMIC
                ks(j) = ks(j) + ki
                i = i + 1
-               j = j + md_max
+               j = j + nd
             END DO
          END DO
       END IF
       IF (jatom >= katom) THEN
          i = 1
-         j = offset_bc
+         j = offset_bc + ob + oc*nb
          DO mc = 1, mc_max
             DO mb = 1, mb_max
                ki = kbc(i)
@@ -2586,23 +2606,24 @@ CONTAINS
                i = i + 1
                j = j + 1
             END DO
+            j = j + nb - mb_max
          END DO
       ELSE
          i = 1
          DO mc = 1, mc_max
-            j = offset_bc + mc - 1
+            j = offset_bc + oc + mc - 1 + ob*nc
             DO mb = 1, mb_max
                ki = kbc(i)
 !$OMP           ATOMIC
                ks(j) = ks(j) + ki
                i = i + 1
-               j = j + mc_max
+               j = j + nc
             END DO
          END DO
       END IF
       IF (iatom >= latom) THEN
          i = 1
-         j = offset_ad
+         j = offset_ad + oa + od*na
          DO md = 1, md_max
             DO ma = 1, ma_max
                ki = kad(i)
@@ -2611,23 +2632,24 @@ CONTAINS
                i = i + 1
                j = j + 1
             END DO
+            j = j + na - ma_max
          END DO
       ELSE
          i = 1
          DO md = 1, md_max
-            j = offset_ad + md - 1
+            j = offset_ad + od + md - 1 + oa*nd
             DO ma = 1, ma_max
                ki = kad(i)
 !$OMP           ATOMIC
                ks(j) = ks(j) + ki
                i = i + 1
-               j = j + md_max
+               j = j + nd
             END DO
          END DO
       END IF
       IF (iatom >= katom) THEN
          i = 1
-         j = offset_ac
+         j = offset_ac + oa + oc*na
          DO mc = 1, mc_max
             DO ma = 1, ma_max
                ki = kac(i)
@@ -2636,17 +2658,18 @@ CONTAINS
                i = i + 1
                j = j + 1
             END DO
+            j = j + na - ma_max
          END DO
       ELSE
          i = 1
          DO mc = 1, mc_max
-            j = offset_ac + mc - 1
+            j = offset_ac + oc + mc - 1 + oa*nc
             DO ma = 1, ma_max
                ki = kac(i)
 !$OMP           ATOMIC
                ks(j) = ks(j) + ki
                i = i + 1
-               j = j + mc_max
+               j = j + nc
             END DO
          END DO
       END IF
@@ -2687,6 +2710,14 @@ CONTAINS
 !> \param atomic_offset_bc ...
 !> \param atomic_offset_ad ...
 !> \param atomic_offset_ac ...
+!> \param nsgfa number of contracted spherical GTOs that belong to iset of iatom (defaults to ma_max)
+!> \param nsgfb number of contracted spherical GTOs that belong to jset of jatom (defaults to mb_max)
+!> \param nsgfc number of contracted spherical GTOs that belong to kset of katom (defaults to mc_max)
+!> \param nsgfd number of contracted spherical GTOs that belong to lset of latom (defaults to md_max)
+!> \param a_shell_offset offset of ishl block in iset (defaults to 0)
+!> \param b_shell_offset offset of jshl block in jset (defaults to 0)
+!> \param c_shell_offset offset of kshl block in kset (defaults to 0)
+!> \param d_shell_offset offset of lshl block in lset (defaults to 0)
 ! **************************************************************************************************
    SUBROUTINE update_fock_matrix_as(ma_max, mb_max, mc_max, md_max, &
                                     fac, symm_fac, density, ks, prim, &
@@ -2694,7 +2725,8 @@ CONTAINS
                                     iatom, jatom, katom, latom, &
                                     iset, jset, kset, lset, offset_bd_set, offset_bc_set, offset_ad_set, &
                                     offset_ac_set, atomic_offset_bd, atomic_offset_bc, atomic_offset_ad, &
-                                    atomic_offset_ac)
+                                    atomic_offset_ac, nsgfa, nsgfb, nsgfc, nsgfd, &
+                                    a_shell_offset, b_shell_offset, c_shell_offset, d_shell_offset)
 
       INTEGER, INTENT(IN)                                :: ma_max, mb_max, mc_max, md_max
       REAL(dp), INTENT(IN)                               :: fac, symm_fac
@@ -2709,99 +2741,124 @@ CONTAINS
                                                             offset_ad_set, offset_ac_set
       INTEGER, INTENT(IN)                                :: atomic_offset_bd, atomic_offset_bc, &
                                                             atomic_offset_ad, atomic_offset_ac
+      INTEGER, INTENT(IN), OPTIONAL                      :: nsgfa, nsgfb, nsgfc, nsgfd
+      INTEGER, INTENT(IN), OPTIONAL                      :: a_shell_offset, b_shell_offset, &
+                                                            c_shell_offset, d_shell_offset
 
       INTEGER                                            :: i, j, ma, mb, mc, md, offset_ac, &
                                                             offset_ad, offset_bc, offset_bd
+      INTEGER                                            :: na, nb, nc, nd, oa, ob, oc, od
+
+      na = ma_max
+      oa = 0
+      IF (PRESENT(nsgfa)) na = nsgfa
+      IF (PRESENT(a_shell_offset)) oa = a_shell_offset
+      nb = mb_max
+      ob = 0
+      IF (PRESENT(nsgfb)) nb = nsgfb
+      IF (PRESENT(b_shell_offset)) ob = b_shell_offset
+      nc = mc_max
+      oc = 0
+      IF (PRESENT(nsgfc)) nc = nsgfc
+      IF (PRESENT(c_shell_offset)) oc = c_shell_offset
+      nd = md_max
+      od = 0
+      IF (PRESENT(nsgfd)) nd = nsgfd
+      IF (PRESENT(d_shell_offset)) od = d_shell_offset
 
       IF (jatom >= latom) THEN
          i = 1
          offset_bd = offset_bd_set(jset, lset) + atomic_offset_bd - 1
-         j = offset_bd
+         j = offset_bd + ob + od*nb
          DO md = 1, md_max
             DO mb = 1, mb_max
                pbd(i) = +density(j)
                i = i + 1
                j = j + 1
             END DO
+            j = j + nb - mb_max
          END DO
       ELSE
          i = 1
          offset_bd = offset_bd_set(lset, jset) + atomic_offset_bd - 1
          DO md = 1, md_max
-            j = offset_bd + md - 1
+            j = offset_bd + od + md - 1 + ob*nd
             DO mb = 1, mb_max
                pbd(i) = -density(j)
                i = i + 1
-               j = j + md_max
+               j = j + nd
             END DO
          END DO
       END IF
       IF (jatom >= katom) THEN
          i = 1
          offset_bc = offset_bc_set(jset, kset) + atomic_offset_bc - 1
-         j = offset_bc
+         j = offset_bc + ob + oc*nb
          DO mc = 1, mc_max
             DO mb = 1, mb_max
                pbc(i) = -density(j)
                i = i + 1
                j = j + 1
             END DO
+            j = j + nb - mb_max
          END DO
       ELSE
          i = 1
          offset_bc = offset_bc_set(kset, jset) + atomic_offset_bc - 1
          DO mc = 1, mc_max
-            j = offset_bc + mc - 1
+            j = offset_bc + oc + mc - 1 + ob*nc
             DO mb = 1, mb_max
                pbc(i) = density(j)
                i = i + 1
-               j = j + mc_max
+               j = j + nc
             END DO
          END DO
       END IF
       IF (iatom >= latom) THEN
          i = 1
          offset_ad = offset_ad_set(iset, lset) + atomic_offset_ad - 1
-         j = offset_ad
+         j = offset_ad + oa + od*na
          DO md = 1, md_max
             DO ma = 1, ma_max
                pad(i) = -density(j)
                i = i + 1
                j = j + 1
             END DO
+            j = j + na - ma_max
          END DO
       ELSE
          i = 1
          offset_ad = offset_ad_set(lset, iset) + atomic_offset_ad - 1
          DO md = 1, md_max
-            j = offset_ad + md - 1
+            j = offset_ad + od + md - 1 + oa*nd
             DO ma = 1, ma_max
                pad(i) = density(j)
                i = i + 1
-               j = j + md_max
+               j = j + nd
             END DO
          END DO
       END IF
       IF (iatom >= katom) THEN
          i = 1
          offset_ac = offset_ac_set(iset, kset) + atomic_offset_ac - 1
-         j = offset_ac
+         j = offset_ac + oa + oc*na
          DO mc = 1, mc_max
             DO ma = 1, ma_max
                pac(i) = +density(j)
                i = i + 1
                j = j + 1
             END DO
+            j = j + na - ma_max
          END DO
       ELSE
          i = 1
          offset_ac = offset_ac_set(kset, iset) + atomic_offset_ac - 1
          DO mc = 1, mc_max
-            j = offset_ac + mc - 1
+            j = offset_ac + oc + mc - 1 + oa*nc
             DO ma = 1, ma_max
                pac(i) = -density(j)
                i = i + 1
-               j = j + mc_max
+               j = j + nc
             END DO
          END DO
       END IF
@@ -2810,7 +2867,7 @@ CONTAINS
 
       IF (jatom >= latom) THEN
          i = 1
-         j = offset_bd
+         j = offset_bd + ob + od*nb
          DO md = 1, md_max
             DO mb = 1, mb_max
 !$OMP           ATOMIC
@@ -2818,22 +2875,23 @@ CONTAINS
                i = i + 1
                j = j + 1
             END DO
+            j = j + nb - mb_max
          END DO
       ELSE
          i = 1
          DO md = 1, md_max
-            j = offset_bd + md - 1
+            j = offset_bd + od + md - 1 + ob*nd
             DO mb = 1, mb_max
 !$OMP           ATOMIC
                ks(j) = ks(j) - kbd(i)
                i = i + 1
-               j = j + md_max
+               j = j + nd
             END DO
          END DO
       END IF
       IF (jatom >= katom) THEN
          i = 1
-         j = offset_bc
+         j = offset_bc + ob + oc*nb
          DO mc = 1, mc_max
             DO mb = 1, mb_max
 !$OMP           ATOMIC
@@ -2841,22 +2899,23 @@ CONTAINS
                i = i + 1
                j = j + 1
             END DO
+            j = j + nb - mb_max
          END DO
       ELSE
          i = 1
          DO mc = 1, mc_max
-            j = offset_bc + mc - 1
+            j = offset_bc + oc + mc - 1 + ob*nc
             DO mb = 1, mb_max
 !$OMP           ATOMIC
                ks(j) = ks(j) + kbc(i)
                i = i + 1
-               j = j + mc_max
+               j = j + nc
             END DO
          END DO
       END IF
       IF (iatom >= latom) THEN
          i = 1
-         j = offset_ad
+         j = offset_ad + oa + od*na
          DO md = 1, md_max
             DO ma = 1, ma_max
 !$OMP           ATOMIC
@@ -2864,23 +2923,24 @@ CONTAINS
                i = i + 1
                j = j + 1
             END DO
+            j = j + na - ma_max
          END DO
       ELSE
          i = 1
          DO md = 1, md_max
-            j = offset_ad + md - 1
+            j = offset_ad + od + md - 1 + oa*nd
             DO ma = 1, ma_max
 !$OMP           ATOMIC
                ks(j) = ks(j) + kad(i)
                i = i + 1
-               j = j + md_max
+               j = j + nd
             END DO
          END DO
       END IF
 ! XXXXXXXXXXXXXXXXXXXXXXXX
       IF (iatom >= katom) THEN
          i = 1
-         j = offset_ac
+         j = offset_ac + oa + oc*na
          DO mc = 1, mc_max
             DO ma = 1, ma_max
 !$OMP           ATOMIC
@@ -2888,16 +2948,17 @@ CONTAINS
                i = i + 1
                j = j + 1
             END DO
+            j = j + na - ma_max
          END DO
       ELSE
          i = 1
          DO mc = 1, mc_max
-            j = offset_ac + mc - 1
+            j = offset_ac + oc + mc - 1 + oa*nc
             DO ma = 1, ma_max
 !$OMP           ATOMIC
                ks(j) = ks(j) - kac(i)
                i = i + 1
-               j = j + mc_max
+               j = j + nc
             END DO
          END DO
       END IF
@@ -2968,18 +3029,18 @@ CONTAINS
 !>        Kohn-Sham matrix and energy. Uses all 8 eri symmetries. Based on original
 !>        implementation by Manuel Guidon
 !> \param qs_env ...
-!> \param x_data - data related HFX
-!> \param ks_matrix - kohn-sham matrix in ao basis
-!> \param ehfx - energy calculated with the updated HFX matrix
-!> \param rho_ao - density matrix in ao basis
-!> \param hfx_section - input_section HFX
-!> \param para_env - MPI environment
+!> \param x_data data related HFX
+!> \param ks_matrix kohn-sham matrix in ao basis
+!> \param ehfx energy calculated with the updated HFX matrix
+!> \param rho_ao density matrix in ao basis
+!> \param hfx_section input_section HFX
+!> \param para_env MPI environment
 !> \param geometry_did_change flag that indicates we have to recalc integrals
-!> \param irep Index for the HFX replica
-!> \param distribute_fock_matrix Flag that indicates whether to communicate the
+!> \param irep index for the HF section replica
+!> \param distribute_fock_matrix flag that indicates whether to communicate the
 !>        new fock matrix or not
-!> \param ispin ...
-!> \param nspins ...
+!> \param ispin spin index of this call, 1 for alpha, 2 for beta
+!> \param nspins either alpha or beta separately (1) or alpha+beta (2)
 !> \par History
 !>      09.2026 created [Johannes Menzel]
 !> \author Johannes Menzel
@@ -3025,6 +3086,7 @@ CONTAINS
       TYPE(cp_logger_type), POINTER                      :: logger
       TYPE(dft_control_type), POINTER                    :: dft_control
       TYPE(hfx_basis_type), DIMENSION(:), POINTER        :: basis_parameter
+      TYPE(hfx_block_range_type), DIMENSION(:), POINTER  :: blocks
       TYPE(hfx_libheric_acc_device), ALLOCATABLE, &
          DIMENSION(:)                                    :: acc_devices
       TYPE(hfx_libheric_acc_kind), ALLOCATABLE, &
@@ -3091,10 +3153,6 @@ CONTAINS
 
       CALL hfx_libheric_create_basis_types(basis_parameter, basis_parameter_l, l_max, &
                                            dft_control%qs_control%eps_pgf_orb)
-
-      ! DELETE-BEFORE-PULL-REQUEST (basis-verify): test-only lossless-repacking check; the subroutine it
-      ! calls carries the same marker and must go with it.
-      CALL hfx_libheric_verify_basis_tables(basis_parameter, basis_parameter_l, l_max, irep, ispin)
 
       CALL get_qs_env(qs_env=qs_env, particle_set=particle_set, atomic_kind_set=atomic_kind_set)
       CALL get_atomic_kind_set(atomic_kind_set=atomic_kind_set, kind_of=kind_of)
@@ -3166,14 +3224,6 @@ CONTAINS
                                               basis_parameter_l, do_periodic, &
                                               x_data%screen_funct_coeffs_kind, &
                                               x_data%screen_funct_coeffs_set, log10_eps_schwarz, cell)
-
-      ! DELETE-BEFORE-PULL-REQUEST (pairlist-verify): test-only comparison of the lists just built against
-      ! build_pair_list; the checker carries the same marker and must be deleted with it. The lists are
-      ! freed right away here because nothing consumes them until the submission loops land.
-      CALL hfx_libheric_verify_pair_lists(basis_parameter, basis_parameter_l, l_max, kind_of, &
-                                          particle_set, do_periodic, x_data%screen_funct_coeffs_set, &
-                                          x_data%screen_funct_coeffs_kind, log10_eps_schwarz, cell, &
-                                          max_set_global, atom_pairs, irep, ispin)
 
       !! Calculate helper array that stores if a certain atomic pair is associated in the KS matrix
       IF (my_geo_change) THEN
@@ -3256,6 +3306,21 @@ CONTAINS
                                antisymmetric=is_anti_symmetric)
       END IF
 
+      !! Needed for MP2-direct
+      IF (.NOT. ASSOCIATED(x_data%pmax_block)) ALLOCATE (x_data%pmax_block(natom, natom), SOURCE=0.0_dp)
+      IF (my_geo_change) THEN
+         ALLOCATE (blocks(natom))
+         DO iatom = 1, natom
+            blocks(iatom)%istart = iatom
+            blocks(iatom)%iend = iatom
+         END DO
+         CALL build_atomic_pair_list(natom, x_data%atomic_pair_list, kind_of, basis_parameter, particle_set, &
+                                     do_periodic, x_data%screen_funct_coeffs_kind, &
+                                     MAXVAL(x_data%screen_funct_coeffs_kind(:, :)%x(2)), log10_eps_schwarz, &
+                                     cell, blocks)
+         DEALLOCATE (blocks)
+      END IF
+
       ALLOCATE (x_data%full_ks_alpha(x_data%block_offset(para_env%num_pe + 1), 1))
       x_data%full_ks_alpha = 0.0_dp
 
@@ -3271,14 +3336,6 @@ CONTAINS
          fac = 0.5_dp*x_data%general_parameter%fraction
       ELSE
          fac = 1.0_dp*x_data%general_parameter%fraction
-      END IF
-
-      !! Clean up: nothing consumes the densities or the K buffer until the integrals libheric returns
-      !! are contracted with them, so they are released here, as hfx_libheric_free_atom_pair_lists does
-      !! for the pair lists.
-      DEALLOCATE (full_density_alpha, x_data%full_ks_alpha)
-      IF (.NOT. x_data%general_parameter%treat_lsd_in_core .AND. my_nspins == 2) THEN
-         DEALLOCATE (full_density_beta, x_data%full_ks_beta)
       END IF
 
       ! Search for CPU accelerator is implicit
@@ -3303,7 +3360,9 @@ CONTAINS
 
       CALL hfx_libheric_create_accelerator_contexts(max_set, nkind, l_max, basis_parameter_l, &
                                                     cell%hmat, acc_devices(1), particle_set, &
-                                                    INT(128*(1024**2), int_8), .FALSE., ctx_handles)
+                                                    INT(128*(1024**2), int_8), &
+                                                    eps_schwarz, x_data%memory_parameter%eps_storage_scaling, &
+                                                    .FALSE., ctx_handles)
 
       !! First num_pe quartet_classes are assigned round-robin to ranks
       !! The remaining quartet classes are obtained first-come-first-serve using the MPI-window
@@ -3324,12 +3383,10 @@ CONTAINS
       ALLOCATE (n_quartets(n_quartet_classes), source=0_int_8)
       ALLOCATE (timings(n_quartet_classes), source=0.0_dp)
 
-      ! DELETE-BEFORE-PULL-REQUEST: quartet recorder, the libheric side of the comparison against
-      ! qdump-libint-pNNN.txt. Opened outside the parallel region, frozen after the first call.
-      CALL hfx_qdump_open("qdump-libheric", para_env%mepos)
-
       !$OMP PARALLEL DEFAULT(NONE) &
-      !$OMP SHARED(atom_ij_idx, atom_pairs, sorted_cells, cell, basis_parameter_l, n_quartet_classes, l_max, &
+      !$OMP SHARED(atom_ij_idx, atom_pairs, sorted_cells, cell, basis_parameter, basis_parameter_l, fac, &
+      !$OMP        full_density_alpha, full_density_beta, is_anti_symmetric, kind_of, my_nspins, &
+      !$OMP        n_quartet_classes, l_max, nso, &
       !$OMP        log10_eps_schwarz, max_npgf, nkind, para_env, ctx_handles, x_data, t_start, t_stop, timings, &
       !$OMP        n_quartets, next_quartet_idx_win, next_quartet_idx, quartet_class_idx, n_classes_on_rank, &
       !$OMP        hfx_section, logger) &
@@ -3345,6 +3402,7 @@ CONTAINS
          LOGICAL                                :: do_p_screening
          REAL(dp)                               :: pmax_atom, screen_kind_ij, screen_kind_kl, rab2, &
                                                    rcd2
+         REAL(dp), ALLOCATABLE, DIMENSION(:)    :: kac, kad, kbc, kbd, pac, pad, pbc, pbd
          REAL(dp), DIMENSION(:, :), POINTER     :: ptr_p_1, ptr_p_2, ptr_p_3, ptr_p_4
          TYPE(hfx_libheric_accelerator_context) :: local_ctx
          TYPE(hfx_libheric_atom_pair_type)      :: atom_pair_ij, atom_pair_kl
@@ -3356,6 +3414,8 @@ CONTAINS
 
          ALLOCATE (P_list%pair_list(max_npgf**2))
          ALLOCATE (Q_list%pair_list(max_npgf**2))
+         ALLOCATE (kac(nso(l_max)**2), kad(nso(l_max)**2), kbc(nso(l_max)**2), kbd(nso(l_max)**2), &
+                   pac(nso(l_max)**2), pad(nso(l_max)**2), pbc(nso(l_max)**2), pbd(nso(l_max)**2))
 
          CALL hfx_libheric_set_potential_operator(local_ctx, x_data%potential_parameter%potential_type, &
                                                   x_data%potential_parameter%omega, &
@@ -3487,7 +3547,7 @@ CONTAINS
                              bas_lck => basis_parameter_l(kkind, lc), &
                              bas_ldl => basis_parameter_l(lkind, ld))
                      IF (.NOT. hfx_libheric_prefetch_cached_atom_quartet( &
-                        local_ctx, iatom - 1, jatom - 1, katom - 1, latom - 1)) THEN
+                         local_ctx, iatom - 1, jatom - 1, katom - 1, latom - 1)) THEN
                         CALL hfx_libheric_set_atom_ids(local_ctx, iatom - 1, jatom - 1, katom - 1, latom - 1)
                         CALL hfx_libheric_submit_shellset_quartets(local_ctx, x_data, atom_pairs(lb, la), atom_pairs(ld, lc), &
                                                                    atom_pair_ij, atom_pair_kl, bas_lai, bas_lbj, bas_lck, &
@@ -3498,6 +3558,14 @@ CONTAINS
                      END IF
                   END ASSOCIATE
                   DO WHILE (hfx_libheric_get_next_staged_atom_quartet(local_ctx, atom_quartet))
+                     CALL hfx_libheric_digest_atom_quartet(atom_quartet, basis_parameter, basis_parameter_l, la, lb, lc, ld, &
+                                                  fac, is_anti_symmetric, x_data, kind_of, pbd, pbc, pad, pac, kbd, kbc, kad, kac, &
+                                                           full_density_alpha(:, 1), x_data%full_ks_alpha(:, 1))
+                     IF (.NOT. x_data%general_parameter%treat_lsd_in_core .AND. my_nspins == 2) THEN
+                        CALL hfx_libheric_digest_atom_quartet(atom_quartet, basis_parameter, basis_parameter_l, la, lb, lc, ld, &
+                                                  fac, is_anti_symmetric, x_data, kind_of, pbd, pbc, pad, pac, kbd, kbc, kad, kac, &
+                                                              full_density_beta(:, 1), x_data%full_ks_beta(:, 1))
+                     END IF
                   END DO
                END DO
 
@@ -3505,6 +3573,14 @@ CONTAINS
             !$OMP BARRIER
             CALL hfx_libheric_finish_quartet_class(local_ctx)
             DO WHILE (hfx_libheric_get_next_staged_atom_quartet(local_ctx, atom_quartet))
+               CALL hfx_libheric_digest_atom_quartet(atom_quartet, basis_parameter, basis_parameter_l, la, lb, lc, ld, &
+                                                  fac, is_anti_symmetric, x_data, kind_of, pbd, pbc, pad, pac, kbd, kbc, kad, kac, &
+                                                     full_density_alpha(:, 1), x_data%full_ks_alpha(:, 1))
+               IF (.NOT. x_data%general_parameter%treat_lsd_in_core .AND. my_nspins == 2) THEN
+                  CALL hfx_libheric_digest_atom_quartet(atom_quartet, basis_parameter, basis_parameter_l, la, lb, lc, ld, &
+                                                  fac, is_anti_symmetric, x_data, kind_of, pbd, pbc, pad, pac, kbd, kbc, kad, kac, &
+                                                        full_density_beta(:, 1), x_data%full_ks_beta(:, 1))
+               END IF
             END DO
             !$OMP ATOMIC
             n_quartets(quartet_class_idx) = n_quartets(quartet_class_idx) + n_quartets_local
@@ -3533,12 +3609,120 @@ CONTAINS
          END DO
 
          DEALLOCATE (P_list%pair_list, Q_list%pair_list)
+         DEALLOCATE (kac, kad, kbc, kbd, pac, pad, pbc, pbd)
       END BLOCK parallel_compute
       !$OMP END PARALLEL
 
-      ! DELETE-BEFORE-PULL-REQUEST: freeze the quartet recorder, so that the dump holds the first call
-      ! of this backend and nothing else, which is also what the freeze on the libint side is for.
-      CALL hfx_qdump_finalize()
+      CALL para_env%sync()
+      BLOCK
+         INTEGER                                            :: act_atomic_block_offset, act_set_offset, &
+                                                               handle_dist_ks, iset, j, jkind, jset, ma, mb, &
+                                                               nseta, nsetb, pa
+         INTEGER, DIMENSION(:), POINTER                     :: nsgfa, nsgfb
+         REAL(dp)                                           :: afac, ene_x_aa, ene_x_aa_diag, ene_x_bb, &
+                                                               ene_x_bb_diag
+         TYPE(dbcsr_p_type), DIMENSION(:), POINTER          :: matrix_ks_aux_fit_hfx
+
+         NULLIFY (matrix_ks_aux_fit_hfx)
+         IF (dft_control%do_admm) CALL get_admm_env(qs_env%admm_env, matrix_ks_aux_fit_hfx=matrix_ks_aux_fit_hfx)
+
+         afac = 1.0_dp
+         IF (is_anti_symmetric) afac = -1.0_dp
+         ene_x_aa_diag = 0.0_dp
+         ene_x_bb_diag = 0.0_dp
+         DO iatom = 1, natom
+            ikind = kind_of(iatom)
+            nseta = basis_parameter(ikind)%nset
+            nsgfa => basis_parameter(ikind)%nsgf
+            jatom = iatom
+            jkind = kind_of(jatom)
+            nsetb = basis_parameter(jkind)%nset
+            nsgfb => basis_parameter(jkind)%nsgf
+            act_atomic_block_offset = x_data%atomic_block_offset(jatom, iatom)
+            DO iset = 1, nseta
+               DO jset = 1, nsetb
+                  act_set_offset = x_data%set_offset(jset, iset, jkind, ikind)
+                  i = act_set_offset + act_atomic_block_offset - 1
+                  DO ma = 1, nsgfa(iset)
+                     j = x_data%set_offset(iset, jset, jkind, ikind) + act_atomic_block_offset - 1 + ma - 1
+                     DO mb = 1, nsgfb(jset)
+                        IF (i > j) THEN
+                           x_data%full_ks_alpha(i, 1) = (x_data%full_ks_alpha(i, 1) + x_data%full_ks_alpha(j, 1)*afac)
+                           x_data%full_ks_alpha(j, 1) = x_data%full_ks_alpha(i, 1)*afac
+                           IF (.NOT. x_data%general_parameter%treat_lsd_in_core .AND. my_nspins == 2) THEN
+                              x_data%full_ks_beta(i, 1) = (x_data%full_ks_beta(i, 1) + x_data%full_ks_beta(j, 1)*afac)
+                              x_data%full_ks_beta(j, 1) = x_data%full_ks_beta(i, 1)*afac
+                           END IF
+                        END IF
+                        ! ** For adiabatically rescaled functionals we need the energy coming from the diagonal elements
+                        IF (i == j) THEN
+                           ene_x_aa_diag = ene_x_aa_diag + x_data%full_ks_alpha(i, 1)*full_density_alpha(i, 1)
+                           IF (.NOT. x_data%general_parameter%treat_lsd_in_core .AND. my_nspins == 2) THEN
+                              ene_x_bb_diag = ene_x_bb_diag + x_data%full_ks_beta(i, 1)*full_density_beta(i, 1)
+                           END IF
+                        END IF
+                        i = i + 1
+                        j = j + nsgfa(iset)
+                     END DO
+                  END DO
+               END DO
+            END DO
+         END DO
+
+         ene_x_aa = 0.0_dp
+         ene_x_bb = 0.0_dp
+         afac = 1.0_dp
+         IF (is_anti_symmetric) afac = 0._dp
+         IF (distribute_fock_matrix) THEN
+            !! Distribute the current KS-matrix to all the processes
+            CALL timeset(routineN//"_dist_KS", handle_dist_ks)
+            CALL distribute_ks_matrix(para_env, x_data%full_ks_alpha(:, 1), ks_matrix(ispin, 1)%matrix, &
+                                      x_data%number_of_p_entries, x_data%block_offset, kind_of, basis_parameter, &
+                                      off_diag_fac=0.5_dp, diag_fac=afac)
+
+            IF (.NOT. x_data%general_parameter%treat_lsd_in_core .AND. my_nspins == 2) THEN
+               CALL distribute_ks_matrix(para_env, x_data%full_ks_beta(:, 1), ks_matrix(2, 1)%matrix, x_data%number_of_p_entries, &
+                                         x_data%block_offset, kind_of, basis_parameter, off_diag_fac=0.5_dp, diag_fac=afac)
+            END IF
+            CALL timestop(handle_dist_ks)
+
+            !! ** Calculate the exchange energy
+            CALL dbcsr_dot(rho_ao(ispin, 1)%matrix, ks_matrix(ispin, 1)%matrix, ene_x_aa)
+
+            !for ADMMS, we need the exchange matrix k(d) for both spins
+            IF (dft_control%do_admm) THEN
+               CALL dbcsr_copy(matrix_ks_aux_fit_hfx(ispin)%matrix, ks_matrix(ispin, 1)%matrix, &
+                               name="HF exch. part of matrix_ks_aux_fit for ADMMS")
+            END IF
+
+            IF (my_nspins == 2 .AND. .NOT. x_data%general_parameter%treat_lsd_in_core) THEN
+               CALL dbcsr_dot(rho_ao(2, 1)%matrix, ks_matrix(2, 1)%matrix, ene_x_bb)
+               !for ADMMS, we need the exchange matrix k(d) for both spins
+               IF (dft_control%do_admm) THEN
+                  CALL dbcsr_copy(matrix_ks_aux_fit_hfx(2)%matrix, ks_matrix(2, 1)%matrix, &
+                                  name="HF exch. part of matrix_ks_aux_fit for ADMMS")
+               END IF
+            END IF
+         ELSE
+            ! ** It is easier to correct the following expression by the diagonal energy contribution,
+            ! ** than explicitly going throuhg the diagonal elements
+            DO pa = 1, SIZE(x_data%full_ks_alpha, 1)
+               ene_x_aa = ene_x_aa + x_data%full_ks_alpha(pa, 1)*full_density_alpha(pa, 1)
+            END DO
+            ! ** Now correct
+            ene_x_aa = (ene_x_aa + ene_x_aa_diag)*0.5_dp
+            IF (my_nspins == 2) THEN
+               DO pa = 1, SIZE(x_data%full_ks_beta, 1)
+                  ene_x_bb = ene_x_bb + x_data%full_ks_beta(pa, 1)*full_density_beta(pa, 1)
+               END DO
+               ! ** Now correct
+               ene_x_bb = (ene_x_bb + ene_x_bb_diag)*0.5_dp
+            END IF
+            CALL para_env%sum(ene_x_aa)
+            IF (my_nspins == 2) CALL para_env%sum(ene_x_bb)
+         END IF
+         ehfx = 0.5_dp*(ene_x_aa + ene_x_bb)
+      END BLOCK
 
       iw = cp_print_key_unit_nr(logger, hfx_section, "HF_INFO", extension=".scfLog")
       IF (iw > 0) THEN
@@ -3554,6 +3738,16 @@ CONTAINS
       DEALLOCATE (acc_devices, acc_kinds, ctx_handles)
       DEALLOCATE (n_quartets, timings)
       DEALLOCATE (next_quartet_buf, next_quartet_idx)
+      DEALLOCATE (full_density_alpha)
+      IF (.NOT. x_data%general_parameter%treat_lsd_in_core .AND. my_nspins == 2) THEN
+         DEALLOCATE (full_density_beta)
+      END IF
+      IF (distribute_fock_matrix) THEN
+         DEALLOCATE (x_data%full_ks_alpha)
+         IF (.NOT. x_data%general_parameter%treat_lsd_in_core .AND. my_nspins == 2) THEN
+            DEALLOCATE (x_data%full_ks_beta)
+         END IF
+      END IF
 
       CALL hfx_libheric_free_atom_pair_lists(l_max, atom_pairs)
 
@@ -3576,8 +3770,6 @@ CONTAINS
 
       CALL timestop(handle)
 
-      MARK_USED(distribute_fock_matrix)
-
    END SUBROUTINE hfx_libheric_integrate_four_center
 
 ! **************************************************************************************************
@@ -3596,7 +3788,7 @@ CONTAINS
 !> \param sorted_cells - hfx_libheric_cells sorted by distance to origin
 !> \param cell - needed for pbc calculation
 !> \param P/Q_list - pgf_pair_lists, have to be allocated beforehand
-!> \param n_quartets - submitted quartet counter
+!> \param n_quartets - submitted primitive quartet counter
 !> \par History
 !>      09.2026 created [Johannes Menzel]
 !> \author Johannes Menzel
@@ -3639,9 +3831,6 @@ CONTAINS
                                                               pgf_ij_bound, pgf_kl_bound, &
                                                               log10_pmax_entry, pmax_entry
       TYPE(hfx_libheric_pgf_pair_type)                     :: P_elem, Q_elem
-      ! DELETE-BEFORE-PULL-REQUEST: quartet recorder, see hfx_helpers.F
-      INTEGER(KIND=int_8)                                  :: qd_count, qd_fp, qd_pgsum
-      INTEGER(KIND=int_8), DIMENSION(2)                    :: qd_img
       TYPE(hfx_screen_coeff_type), DIMENSION(:, :), &
          POINTER                                           :: model_pgf, model_R_pgf
       ASSOCIATE (ikind => atom_pair_ij%atom1%kind_idx, jkind => atom_pair_ij%atom2%kind_idx, &
@@ -3688,11 +3877,6 @@ CONTAINS
                      kset = atom_pairs_ket%set_list(kl_set)%set1
                      lset = atom_pairs_ket%set_list(kl_set)%set2
                      ASSOCIATE (ksetg => bas_lck%global_set(kset), lsetg => bas_ldl%global_set(lset))
-                        ! DELETE-BEFORE-PULL-REQUEST: quartet recorder, per set quadruple.
-                        qd_count = 0_int_8
-                        qd_fp = 0_int_8
-                        qd_pgsum = 0_int_8
-                        qd_img = 0_int_8
                         outer_set_kl_bound = coeffs_set_kl(lsetg, ksetg)%x(1)*rcd2 + coeffs_set_kl(lsetg, ksetg)%x(2)
                         IF (outer_set_ij_bound + outer_set_kl_bound + pmax_atom < log10_eps_schwarz) CYCLE
                         IF (do_p_screening) THEN
@@ -3764,10 +3948,9 @@ CONTAINS
                                        IF (has_cutoff) PQ_R_c_dist2 = (R_P + R_Q + R_c)**2
                                        IF (rpq2 > PQ_R_c_dist2) CYCLE
                                        CALL hfx_libheric_set_exponent_ids(ctx, P_elem%pgf1 - 1, P_elem%pgf2 - 1, &
-                                                                               Q_elem%pgf1 - 1, Q_elem%pgf2 - 1)
+                                                                          Q_elem%pgf1 - 1, Q_elem%pgf2 - 1)
                                        DO Q_off_idx = 1, SIZE(sorted_cells)
                                           IF (sorted_cells(Q_off_idx)%dist2 > PQ_R_c_dist2) EXIT
-                                          CALL hfx_qdump_probe_visit()
                                           QQQ = QQ + sorted_cells(Q_off_idx)%cell_r!x_data%neighbor_cells(Q_off_idx)%cell_r
                                           PQ = P - QQQ
                                           rpq2 = PQ(1)**2 + PQ(2)**2 + PQ(3)**2
@@ -3776,27 +3959,6 @@ CONTAINS
                                           CALL hfx_libheric_set_Q_offset(ctx, Q_off(1), Q_off(2), Q_off(3))
                                           CALL hfx_libheric_submit_peri(ctx)
                                           n_quartets = n_quartets + 1
-                                          CALL hfx_qdump_probe_admit(sorted_cells(Q_off_idx)%dist2 > 0.0_dp)
-                                          ! DELETE-BEFORE-PULL-REQUEST: quartet recorder. One quartet
-                                          ! per image that survived the distance test, which is the
-                                          ! unit coulomb4 counts its nproducts in.
-                                          qd_count = qd_count + 1_int_8
-                                          qd_fp = qd_fp + hfx_qdump_member(P_elem%pgf1, P_elem%pgf2, &
-                                                                           Q_elem%pgf1, Q_elem%pgf2)
-                                          qd_pgsum = qd_pgsum + P_elem%pgf1 + P_elem%pgf2 + &
-                                                     Q_elem%pgf1 + Q_elem%pgf2
-                                          ! DELETE-BEFORE-PULL-REQUEST: which image this quartet is.
-                                          ! The CD pair is written the way four_center forms it - pbc
-                                          ! shift first, then the Q_off cell - because that is the one
-                                          ! order in which the two backends' positions mean the same.
-                                          IF (x_data%periodic_parameter%do_periodic) THEN
-                                             qd_img = qd_img + hfx_qdump_image( &
-                                                cell%h_inv, &
-                                                RESHAPE([ra, rbb, (rc + shift) + &
-                                                         sorted_cells(Q_off_idx)%cell_r, &
-                                                         (rdd + shift) + &
-                                                         sorted_cells(Q_off_idx)%cell_r], [3, 4]))
-                                          END IF
                                        END DO
                                     END DO
                                  END DO
@@ -3806,15 +3968,6 @@ CONTAINS
                         END DO
                         END DO
                         END DO
-                        ! DELETE-BEFORE-PULL-REQUEST: one record per atom quartet and set quadruple.
-                        ! The sets are written in the per-kind numbering the libint path uses, not the
-                        ! per-(kind, l) numbering this kernel enumerates in; the atoms carry their
-                        ! global particle-set indices, which is why the kinds are not recorded too.
-                        CALL hfx_qdump_record( &
-                           [atom_pair_ij%atom1%atom_idx, atom_pair_ij%atom2%atom_idx, &
-                            atom_pair_kl%atom1%atom_idx, atom_pair_kl%atom2%atom_idx], &
-                           [isetg, jsetg, ksetg, lsetg], count=qd_count, fp=qd_fp, &
-                           pgsum=qd_pgsum, img=qd_img)
                      END ASSOCIATE
                   END DO
                END ASSOCIATE
@@ -3823,579 +3976,160 @@ CONTAINS
       END ASSOCIATE
    END SUBROUTINE hfx_libheric_submit_shellset_quartets
 
-! DELETE-BEFORE-PULL-REQUEST: test-only checker. Delete this routine together with its CALL in
-! hfx_libheric_integrate_four_center; no production code calls it. Riding into
-! libheric-interface-minimal is fine, into an upstream pull request it is not.
-!
 ! **************************************************************************************************
-!> BRANCH-ONLY TEST HARNESS (basis-verify): verification scaffolding, delete before any pull request.
-!>
-!> Checks that basis_parameter_l is a lossless re-packing of basis_parameter:
-!>  - the (kind,l) tables PARTITION the basis: every shell of every set appears in exactly one table,
-!>    for its own l, once - so a shell silently dropped by a too small l_max, or one placed in the
-!>    wrong table, is caught;
-!>  - the payload is identical after the index remap: npgf, nsgf, nshell, first_sgf, zet, gcc and the
-!>    sphi coset windows reached through both layouts' offsets;
-!>  - radii are NOT compared (a per-l subset legitimately has smaller radii, ADR-0004 D15), and the
-!>    trailing sphi column produced by the post-incremented sgf_ctr is reported, not judged.
-!>
-!> Prints one HFXBASISVERIFY line per call, one HFXBASISKIND line per kind, up to 8 HFXBASISFAIL
-!> lines. Never aborts, so a failure shows up only as HFXBASISFAIL lines in the .scfLog: a checked run has
-!> to be read, it cannot be told apart from a clean one by its exit status.
+!> \brief iterate through libheric atom quartet and contract all its shellset quartets into the K-Matrix
+!> \param atom_quartet the shellset quartets of one atom quartet that survived screening, with their integrals
+!> \param basis_parameter hfx basis sets (one per atom kind)
+!> \param basis_parameter_l libheric basis sets (one per angular momentum and atom kind)
+!> \param la first angular momentum index of current quartet class
+!> \param lb second angular momentum index of current quartet class
+!> \param lc third angular momentum index of current quartet class
+!> \param ld fourth angular momentum index of current quartet class
+!> \param fac multiplication factor (spin)
+!> \param is_anti_symmetric .TRUE. if the P and K matrices are of antisymmetric dbcsr type
+!> \param x_data data related to HFX
+!> \param kind_of map from atom index to atom kind
+!> \param pbd buffer that will contain P(b,d)
+!> \param pbc buffer that will contain P(b,c)
+!> \param pad buffer that will contain P(a,d)
+!> \param pac buffer that will contain P(a,c)
+!> \param kbd buffer for KS(b,d)
+!> \param kbc buffer for KS(b,c)
+!> \param kad buffer for KS(a,d)
+!> \param kac buffer for KS(a,c)
+!> \param density upper triangular density matrix, flat and replicated on every rank
+!> \param ks upper triangular fock matrix, flat and replicated on every rank
+!> \par History
+!>      11.2026 created [Johannes Menzel]
+!> \author Johannes Menzel
 ! **************************************************************************************************
-   SUBROUTINE hfx_libheric_verify_basis_tables(basis_parameter, basis_parameter_l, l_max, irep, ispin)
+   SUBROUTINE hfx_libheric_digest_atom_quartet(atom_quartet, basis_parameter, basis_parameter_l, &
+                                               la, lb, lc, ld, fac, is_anti_symmetric, x_data, kind_of, &
+                                               pbd, pbc, pad, pac, kbd, kbc, kad, kac, density, ks)
 
+      TYPE(hfx_libheric_atom_quartet), INTENT(IN)             :: atom_quartet
       TYPE(hfx_basis_type), DIMENSION(:), POINTER, INTENT(IN) :: basis_parameter
       TYPE(hfx_libheric_basis_type), DIMENSION(:, :), &
          ALLOCATABLE, INTENT(IN)                              :: basis_parameter_l
-      INTEGER, INTENT(IN)                                      :: l_max
-      INTEGER, INTENT(IN)                                      :: irep
-      INTEGER, INTENT(IN)                                      :: ispin
+      INTEGER, INTENT(IN)                                      :: la, lb, lc, ld
+      REAL(dp), INTENT(IN)                                     :: fac
+      LOGICAL, INTENT(IN)                                      :: is_anti_symmetric
+      TYPE(hfx_type), POINTER, INTENT(IN)                      :: x_data
+      INTEGER, DIMENSION(:), INTENT(IN)                        :: kind_of
+      REAL(dp), DIMENSION(*), INTENT(INOUT)                    :: pbd, pbc, pad, pac, kbd, kbc, kad, kac
+      REAL(dp), DIMENSION(:), INTENT(IN)                       :: density
+      REAL(dp), DIMENSION(:), INTENT(INOUT)                    :: ks
 
-      INTEGER :: col_red, col_src, first_pgf, first_pgf_red, isgf, ishl, ishl_red, iset, &
-                 iset_red, ikind, ipgf, l, l_max_src, max_shl_src, n_detail, n_mis, &
-                 n_shl_expect, n_sgf_expect, n_set_src, n_shell_tot, n_sgf_tot, n_mixed, &
-                 n_mixed_kind, n_kind, sgf_sum_l, shl_sum_l, tail_cols, tail_cols_lo, tail_cols_hi
-      LOGICAL, DIMENSION(:, :), ALLOCATABLE :: seen
-      REAL(dp) :: maxdiff, maxdiff_all, tail_max_all
-      CHARACTER(LEN=4) :: verdict
-      CHARACTER(LEN=400) :: line
-      !> One A descriptor per label, one value per A: the two counts are then trivially checkable.
-      CHARACTER(LEN=*), PARAMETER :: fmt_kind = '(A,A,I0,A,I0,A,I0,A,I0,A,I0,A,I0,A,I0,A,ES9.2)'
-      CHARACTER(LEN=*), PARAMETER :: fmt_verify = &
-                                     '(A,A,I0,A,I0,A,A,A,I0,A,I0,A,I0,A,I0,A,I0,A,ES13.5E2,A,I0,A,I0,A,ES13.5E2)'
+      INTEGER                                                  :: a_off, b_off, c_off, d_off, iatom, ikind, iset, iset_quartet, &
+                                                                  jatom, jkind, jset, katom, kkind, kset, latom, lkind, lset, &
+                                                                  nsgfa, nsgfb, nsgfc, nsgfd
+      INTEGER, DIMENSION(:, :), POINTER                        :: offset_ac_set, offset_ad_set, &
+                                                                  offset_bc_set, offset_bd_set
+      REAL(dp)                                                 :: symm_fac
 
-      n_kind = SIZE(basis_parameter)
-      n_mis = 0
-      n_detail = 0
-      n_mixed = 0
-      maxdiff_all = 0.0_dp
-      tail_max_all = 0.0_dp
-      tail_cols_lo = 0
-      tail_cols_hi = 0
+      CPASSERT(SIZE(atom_quartet%integrals, 1) == nso(la)*nso(lb)*nso(lc)*nso(ld))
+      CPASSERT(SIZE(atom_quartet%shellset_ids, 1) == 8)
 
-      IF (.NOT. ALLOCATED(basis_parameter_l)) THEN
-         WRITE (line, '(A,A,I0,A,I0,A,A)') 'HFXBASISVERIFY', ' irep=', irep, ' ispin=', ispin, &
-            ' verdict=', 'FAIL tables not allocated'
-         PRINT '(A)', TRIM(line)
-         RETURN
-      END IF
+      iatom = atom_quartet%quartet_id(1) + 1
+      jatom = atom_quartet%quartet_id(2) + 1
+      katom = atom_quartet%quartet_id(3) + 1
+      latom = atom_quartet%quartet_id(4) + 1
+      ikind = kind_of(iatom)
+      jkind = kind_of(jatom)
+      kkind = kind_of(katom)
+      lkind = kind_of(latom)
+      ASSOCIATE (bas_lai => basis_parameter_l(ikind, la), &
+                 bas_lbj => basis_parameter_l(jkind, lb), &
+                 bas_lck => basis_parameter_l(kkind, lc), &
+                 bas_ldl => basis_parameter_l(lkind, ld))
 
-      DO ikind = 1, n_kind
-         ASSOCIATE (src => basis_parameter(ikind))
+         !! calculate symmetry_factor according to degeneracy of atomic quartet
+         symm_fac = 0.5_dp
+         IF (iatom == jatom) symm_fac = symm_fac*2.0_dp
+         IF (katom == latom) symm_fac = symm_fac*2.0_dp
+         IF (iatom == katom .AND. jatom == latom .AND. iatom /= jatom .AND. katom /= latom) symm_fac = symm_fac*2.0_dp
+         IF (iatom == katom .AND. iatom == jatom .AND. katom == latom) symm_fac = symm_fac*2.0_dp
+         symm_fac = 1.0_dp/symm_fac
 
-            n_set_src = src%nset
-            n_shell_tot = SUM(src%nshell(1:n_set_src))
-            n_sgf_tot = src%nsgf_total
-            l_max_src = MAXVAL(src%lmax(1:n_set_src))
-            max_shl_src = MAXVAL(src%nshell(1:n_set_src))
-            ALLOCATE (seen(max_shl_src, n_set_src), SOURCE=.FALSE.)
-            n_mixed_kind = 0
-            DO iset = 1, n_set_src
-               IF (src%lmin(iset) < src%lmax(iset)) n_mixed_kind = n_mixed_kind + 1
-            END DO
-            n_mixed = n_mixed + n_mixed_kind
-
-            sgf_sum_l = 0
-            shl_sum_l = 0
-            DO l = 0, l_max
-               sgf_sum_l = sgf_sum_l + basis_parameter_l(ikind, l)%nsgf_total
-               shl_sum_l = shl_sum_l + basis_parameter_l(ikind, l)%nshellsets
-            END DO
-            IF (sgf_sum_l /= n_sgf_tot) CALL report_fail(ikind, l_max, 0, 0, &
-                                                         'SUM(nsgf_total over l) != nsgf_total')
-            IF (shl_sum_l /= n_shell_tot) CALL report_fail(ikind, l_max, 0, 0, &
-                                                           'SUM(nshellsets over l) != nshell total')
-
-            DO l = 0, l_max
-               ASSOCIATE (bp => basis_parameter_l(ikind, l))
-
-                  tail_cols = SIZE(bp%sphi, 2) - bp%nsgf_total
-                  tail_cols_lo = MIN(tail_cols_lo, tail_cols)
-                  tail_cols_hi = MAX(tail_cols_hi, tail_cols)
-                  IF (SIZE(bp%sphi, 2) > bp%nsgf_total .AND. SIZE(bp%sphi, 1) > 0) THEN
-                     tail_max_all = MAX(tail_max_all, MAXVAL(ABS(bp%sphi(:, bp%nsgf_total + 1:))))
-                  END IF
-
-                  DO iset_red = 1, bp%nset
-                     iset = bp%global_set(iset_red)
-                     IF (iset < 1 .OR. iset > n_set_src) THEN
-                        CALL report_fail(ikind, l, iset_red, 0, 'global_set out of range')
-                        CYCLE
-                     END IF
-                     IF (.NOT. (src%lmin(iset) <= l .AND. l <= src%lmax(iset))) THEN
-                        CALL report_fail(ikind, l, iset, 0, 'set does not span this l')
-                     END IF
-                     IF (bp%npgf(iset_red) /= src%npgf(iset)) THEN
-                        CALL report_fail(ikind, l, iset, 0, 'npgf differs')
-                     END IF
-
-                     n_shl_expect = 0
-                     DO ishl = 1, src%nshell(iset)
-                        IF (src%nl(ishl, iset) == l) n_shl_expect = n_shl_expect + 1
-                     END DO
-                     IF (bp%nshell(iset_red) /= n_shl_expect) THEN
-                        CALL report_fail(ikind, l, iset, 0, 'nshell differs')
-                     END IF
-                     n_sgf_expect = n_shl_expect*nso(l)
-                     IF (bp%nsgf(iset_red) /= n_sgf_expect) THEN
-                        CALL report_fail(ikind, l, iset, 0, 'nsgf differs')
-                     END IF
-
-                     IF (bp%npgf(iset_red) > 0) THEN
-                        maxdiff = MAXVAL(ABS(bp%zet(1:bp%npgf(iset_red), iset_red) &
-                                             - src%zet(1:bp%npgf(iset_red), iset)))
-                        maxdiff_all = MAX(maxdiff_all, maxdiff)
-                     END IF
-
-                     DO ishl_red = 1, bp%nshell(iset_red)
-                        ishl = bp%global_shl(ishl_red, iset_red)
-                        IF (ishl < 1 .OR. ishl > src%nshell(iset)) THEN
-                           CALL report_fail(ikind, l, iset, ishl_red, 'global_shl out of range')
-                           CYCLE
-                        END IF
-                        IF (src%nl(ishl, iset) /= l) THEN
-                           CALL report_fail(ikind, l, iset, ishl, 'shell l != table l')
-                        END IF
-                        IF (seen(ishl, iset)) THEN
-                           CALL report_fail(ikind, l, iset, ishl, 'shell covered twice')
-                        END IF
-                        seen(ishl, iset) = .TRUE.
-
-                        IF (bp%npgf(iset_red) > 0) THEN
-                           maxdiff = MAXVAL(ABS(bp%gcc(1:bp%npgf(iset_red), ishl_red, iset_red) &
-                                                - src%gcc(1:bp%npgf(iset_red), ishl, iset)))
-                           maxdiff_all = MAX(maxdiff_all, maxdiff)
-
-                           DO isgf = 0, nso(l) - 1
-                              col_red = bp%first_sgf(ishl_red, iset_red) + isgf
-                              col_src = src%first_sgf(ishl, iset) + isgf
-                              IF (col_red < 1 .OR. col_red > SIZE(bp%sphi, 2) .OR. &
-                                  col_src < 1 .OR. col_src > SIZE(src%sphi, 2)) THEN
-                                 CALL report_fail(ikind, l, iset, ishl, 'sphi column out of range')
-                                 CYCLE
-                              END IF
-                              DO ipgf = 1, bp%npgf(iset_red)
-                                 first_pgf_red = 1 + (ipgf - 1)*nco(l)
-                                 first_pgf = 1 + (ipgf - 1)*ncoset(src%lmax(iset)) + ncoset(l - 1)
-                                 IF (first_pgf_red + nco(l) - 1 > SIZE(bp%sphi, 1) .OR. &
-                                     first_pgf + nco(l) - 1 > SIZE(src%sphi, 1)) THEN
-                                    CALL report_fail(ikind, l, iset, ishl, &
-                                                     'sphi row out of range')
-                                    CYCLE
-                                 END IF
-                                 maxdiff = MAXVAL(ABS(bp%sphi(first_pgf_red: &
-                                                              first_pgf_red + nco(l) - 1, &
-                                                              col_red) &
-                                                      - src%sphi(first_pgf:first_pgf + nco(l) - 1, &
-                                                                 col_src)))
-                                 maxdiff_all = MAX(maxdiff_all, maxdiff)
-                              END DO
-                           END DO
-                        END IF
-                     END DO
-                  END DO
-               END ASSOCIATE
-            END DO
-
-            DO iset = 1, n_set_src
-               DO ishl = 1, src%nshell(iset)
-                  IF (.NOT. seen(ishl, iset)) THEN
-                     IF (src%nl(ishl, iset) > l_max) THEN
-                        CALL report_fail(ikind, src%nl(ishl, iset), iset, ishl, &
-                                         'shell l exceeds l_max, silently dropped')
-                     ELSE
-                        CALL report_fail(ikind, src%nl(ishl, iset), iset, ishl, &
-                                         'shell covered by no table')
-                     END IF
-                  END IF
-               END DO
-            END DO
-            DEALLOCATE (seen)
-
-            WRITE (line, fmt_kind) 'HFXBASISKIND', ' irep=', irep, ' kind=', ikind, ' nset=', &
-               n_set_src, ' shell=', n_shell_tot, ' sgf=', n_sgf_tot, ' lmax_basis=', l_max_src, &
-               ' mixed_sets=', n_mixed_kind, ' kind_radius=', src%kind_radius
-            PRINT '(A)', TRIM(line)
-
-         END ASSOCIATE
-      END DO
-
-      IF (n_mis == 0 .AND. maxdiff_all == 0.0_dp) THEN
-         verdict = 'PASS'
-      ELSE
-         verdict = 'FAIL'
-      END IF
-      WRITE (line, fmt_verify) 'HFXBASISVERIFY', ' irep=', irep, ' ispin=', ispin, ' verdict=', &
-         TRIM(verdict), ' mismatches=', n_mis, ' kind=', n_kind, ' mixed_sets=', n_mixed, &
-         ' tables=', n_kind*(l_max + 1), ' l_max=', l_max, ' maxdiff=', maxdiff_all, &
-         ' tail_lo=', tail_cols_lo, ' tail_hi=', tail_cols_hi, ' tail_max=', tail_max_all
-      PRINT '(A)', TRIM(line)
-
-   CONTAINS
-
-! **************************************************************************************************
-!> Count a mismatch and itemise the first few
-      SUBROUTINE report_fail(ikind, l, iset, ishl, what)
-         INTEGER, INTENT(IN) :: ikind, l, iset, ishl
-         CHARACTER(LEN=*), INTENT(IN) :: what
-
-         n_mis = n_mis + 1
-         IF (n_detail < 8) THEN
-            n_detail = n_detail + 1
-            WRITE (line, '(A,4(1X,A,I0),1X,A,A)') 'HFXBASISFAIL', 'kind=', ikind, ' l=', l, &
-               ' set=', iset, ' shl=', ishl, '->', TRIM(what)
-            PRINT '(A)', TRIM(line)
+         IF (jatom < latom) THEN
+            offset_bd_set => x_data%set_offset(:, :, lkind, jkind)
+         ELSE
+            offset_bd_set => x_data%set_offset(:, :, jkind, lkind)
          END IF
-      END SUBROUTINE report_fail
-
-   END SUBROUTINE hfx_libheric_verify_basis_tables
-   ! DELETE-BEFORE-PULL-REQUEST: end of the test-only checker; its header states the full deletion set.
-
-! **************************************************************************************************
-!> \brief DELETE-BEFORE-PULL-REQUEST: pair-list equivalence check (test only, see D5).
-!> \param basis_parameter master's per-kind tables, needed by the reference build_pair_list call ...
-!> \param basis_parameter_l libheric's per-kind per-l tables, the input of the builder under test ...
-!> \param l_max highest l in basis_parameter_l ...
-!> \param kind_of the kind index of every atom ...
-!> \param particle_set the atoms, positions in atomic units ...
-!> \param do_periodic whether to wrap separations into the cell ...
-!> \param screen_coeffs_set kind/set screening bounds, indexed by kind-level set number ...
-!> \param screen_coeffs_kind kind screening bounds ...
-!> \param log10_eps_schwarz log10 of the Schwarz threshold ...
-!> \param cell the simulation cell ...
-!> \param max_set_global the largest number of sets of any kind ...
-!> \param atom_pairs the per-(la, lb) lists built by the kernel, the object under test ...
-!> \param irep the replica index, only for the report ...
-!> \param ispin the spin index, only for the report ...
-!>
-!> Builds the atom and set pair lists twice over the *whole* system -- once with the reference
-!> build_pair_list(i_start=1, i_end=natom, j_start=1, j_end=natom) with density screening disabled, and once
-!> with the per-l hfx_libheric_build_atom_pair_lists -- and checks that the per-l lists cover the reference.
-!> The two lists are related through hfx_libheric_basis_type%global_set, which maps the reduced set numbering
-!> of a (kind, l) block back to master's kind-level numbering, and that relation is **many to many**:
-!> hfx_libheric_create_basis_types emits one per-l set for every l in [lmin(iset), lmax(iset)] and a master
-!> set is grouped by exponent, so one set legitimately carries shells of several l (basis_parameter%nsf
-!> counts them per l in %nsgfl). Positions therefore cannot be computed arithmetically -- same-l sets need
-!> not be contiguous -- so the check inverts %global_set into lset_of(kind, l, iset) and compares members.
-!>  - every surviving reference set pair (iset, jset) of an atom pair must be present as the set pair
-!>    (lset_of(ikind, la, iset), lset_of(jkind, lb, jset)) in the block atom_pairs(lb, la) -- the builder
-!>    stores the (la, lb) block at atom_pairs(lb, la) -- for **every** la and lb that has an image, which is
-!>    the coverage statement, and it subsumes atom-pair coverage because a set pair can only be found in an
-!>    atom pair that is there;
-!>  - the converse: every per-l set pair must map back through %global_set to a set pair the reference
-!>    emitted for the same atom pair, and the two totals must be equal, which is what makes the per-l lists a
-!>    cover rather than a superset;
-!>  - lset_of must be one-to-one (dup_images) and its non-zero pattern must match master's own %nsgfl
-!>    (nsgfl_mismatch), which pins the per-l split to master's per-l shell counts rather than to itself;
-!>  - a reference element whose set pairs are *all* screened is legitimately absent from the per-l lists,
-!>    since the builder drops atom pairs with an empty set list; those are counted as all_screened.
-!> The reference is fed an atom-pair mask of .TRUE.: build_pair_list re-applies the very kind-level test that
-!> build_atomic_pair_list uses (same coefficients, same threshold, and pmax_blocks is 0 here), so an all-.TRUE.
-!> mask yields exactly the list a freshly built mask would, without depending on the cached one being current.
-!> Prints one HFXPAIRLIST line and up to 8 HFXPAIRFAIL lines; never aborts.
-! **************************************************************************************************
-   SUBROUTINE hfx_libheric_verify_pair_lists(basis_parameter, basis_parameter_l, l_max, kind_of, &
-                                             particle_set, do_periodic, screen_coeffs_set, &
-                                             screen_coeffs_kind, log10_eps_schwarz, cell, &
-                                             max_set_global, atom_pairs, irep, ispin)
-
-      TYPE(hfx_basis_type), DIMENSION(:), POINTER, &
-         INTENT(IN)                                       :: basis_parameter
-      TYPE(hfx_libheric_basis_type), DIMENSION(:, :), &
-         ALLOCATABLE, INTENT(IN)                          :: basis_parameter_l
-      INTEGER, INTENT(IN)                                :: l_max
-      INTEGER, DIMENSION(:), INTENT(IN)                  :: kind_of
-      TYPE(particle_type), DIMENSION(:), POINTER, &
-         INTENT(IN)                                       :: particle_set
-      LOGICAL, INTENT(IN)                                :: do_periodic
-      TYPE(hfx_screen_coeff_type), DIMENSION(:, :, :, :), &
-         POINTER, INTENT(IN)                              :: screen_coeffs_set
-      TYPE(hfx_screen_coeff_type), DIMENSION(:, :), &
-         POINTER, INTENT(IN)                              :: screen_coeffs_kind
-      REAL(KIND=dp), INTENT(IN)                          :: log10_eps_schwarz
-      TYPE(cell_type), POINTER                           :: cell
-      INTEGER, INTENT(IN)                                :: max_set_global
-      TYPE(hfx_libheric_atom_pair_list_type), DIMENSION(:, :), &
-         ALLOCATABLE, INTENT(IN)                         :: atom_pairs
-      INTEGER, INTENT(IN)                                :: irep
-      INTEGER, INTENT(IN)                                :: ispin
-
-      INTEGER :: i_match, i_element, iatom, ikind, il, iset, iset_l, jatom, jkind, jset, jset_l, k_set, &
-                 la, lb, n_absent, n_all, n_all_screened, n_detail, n_dup_images, &
-                 n_found, n_l_sets, n_missing, n_nsgfl, n_ref_atoms, n_ref_sets, n_unexpected, &
-                 natom, nkind
-      INTEGER(int_8) :: ilo, ihi
-      LOGICAL, ALLOCATABLE, DIMENSION(:, :) :: all_pairs
-      LOGICAL, ALLOCATABLE, DIMENSION(:, :, :, :) :: ref_mask
-      CHARACTER(LEN=6) :: verdict
-      CHARACTER(LEN=500) :: line
-      REAL(KIND=dp) :: coeffs_kind_max0, pmax_blocks
-      TYPE(pair_list_type) :: list_ref
-      TYPE(pair_set_list_type), ALLOCATABLE, DIMENSION(:) :: set_list_ref
-      INTEGER, ALLOCATABLE, DIMENSION(:, :, :) :: lset_of
-
-      natom = SIZE(kind_of)
-      nkind = SIZE(basis_parameter)
-      n_absent = 0
-      n_all = 0
-      n_all_screened = 0
-      n_detail = 0
-      n_dup_images = 0
-      n_found = 0
-      n_l_sets = 0
-      n_missing = 0
-      n_nsgfl = 0
-      n_ref_atoms = 0
-      n_ref_sets = 0
-      n_unexpected = 0
-      ! The reference is asked for the whole system in one call, so set_list must hold the set pairs of every
-      ! atom pair: master sizes it (max_set*block_size)**2 per block, here block_size is effectively natom.
-      ALLOCATE (all_pairs(natom, natom), lset_of(nkind, 0:l_max, max_set_global), &
-                ref_mask(natom, natom, max_set_global, max_set_global), &
-                set_list_ref((max_set_global*natom)**2))
-      all_pairs = .TRUE.
-      lset_of = 0
-      ref_mask = .FALSE.
-      coeffs_kind_max0 = MAXVAL(screen_coeffs_kind(:, :)%x(2))
-      pmax_blocks = 0.0_dp
-      ! list%elements is fixed at max_atom_block**2, which a single whole-system call can overflow; refuse
-      ! rather than let build_pair_list write past it.
-      IF (natom*(natom + 1)/2 > SIZE(list_ref%elements)) THEN
-         WRITE (line, '(A,2(1X,A,I0),1X,A,A,1X,A,I0)') 'HFXPAIRLIST', 'irep=', irep, 'ispin=', ispin, &
-            'verdict=', 'SKIP', 'natom=', natom, 'reason=', 'reference list capacity exceeded'
-         PRINT '(A)', TRIM(line)
-         DEALLOCATE (all_pairs, lset_of, ref_mask, set_list_ref)
-         RETURN
-      END IF
-
-      ! Invert %global_set: lset_of(ikind, l, iset) is the reduced set of the (ikind, l) block that stands for
-      ! master's kind-level set iset, 0 where this kind has nothing of that l. Positions are never computed,
-      ! because a kind-level set spans every l in [lmin, lmax] and same-l sets are not contiguous.
-      DO ikind = 1, nkind
-         DO il = 0, l_max
-            DO k_set = 1, basis_parameter_l(ikind, il)%nset
-               iset = basis_parameter_l(ikind, il)%global_set(k_set)
-               IF (iset < 1 .OR. iset > max_set_global) THEN
-                  n_unexpected = n_unexpected + 1
-                  CALL report_pair_fail(ikind, iset, il, k_set, 'global_set out of range', n_detail)
-                  CYCLE
-               END IF
-               IF (lset_of(ikind, il, iset) /= 0) n_dup_images = n_dup_images + 1
-               lset_of(ikind, il, iset) = k_set
-            END DO
-         END DO
-      END DO
-      ! Pin the split to master's own per-l shell counts rather than to itself: a (kind, l) image must exist
-      ! exactly when that kind's set iset carries a shell of angular momentum l.
-      DO ikind = 1, nkind
-         IF (.NOT. ASSOCIATED(basis_parameter(ikind)%nsgfl)) CYCLE
-         DO iset = 1, MIN(basis_parameter(ikind)%nset, max_set_global)
-            DO il = 0, MIN(l_max, UBOUND(basis_parameter(ikind)%nsgfl, 1))
-               IF ((lset_of(ikind, il, iset) > 0) .NEQV. &
-                   (basis_parameter(ikind)%nsgfl(il, iset) > 0)) THEN
-                  n_nsgfl = n_nsgfl + 1
-                  CALL report_pair_fail(ikind, iset, il, 0, 'image disagrees with nsgfl', n_detail)
-               END IF
-            END DO
-         END DO
-      END DO
-
-      ! the reference: one call over all atoms, density screening off, exactly as requested
-      CALL build_pair_list(natom, list_ref, set_list_ref, 1, natom, 1, natom, kind_of, basis_parameter, &
-                           particle_set, do_periodic, screen_coeffs_set, screen_coeffs_kind, &
-                           coeffs_kind_max0, log10_eps_schwarz, cell, pmax_blocks, all_pairs)
-
-      ! Collect what the reference kept, as a mask over kind-level set pairs. An element whose set pairs all
-      ! screened out has an empty bounds slice; the builder legitimately drops such an atom pair, so it is
-      ! counted rather than compared.
-      n_ref_atoms = list_ref%n_element
-      DO i_element = 1, n_ref_atoms
-         IF (list_ref%elements(i_element)%set_bounds(1) > &
-             list_ref%elements(i_element)%set_bounds(2)) THEN
-            n_all_screened = n_all_screened + 1
-            CYCLE
+         IF (jatom < katom) THEN
+            offset_bc_set => x_data%set_offset(:, :, kkind, jkind)
+         ELSE
+            offset_bc_set => x_data%set_offset(:, :, jkind, kkind)
          END IF
-         iatom = list_ref%elements(i_element)%pair(1)
-         jatom = list_ref%elements(i_element)%pair(2)
-         IF (iatom < 1 .OR. iatom > natom .OR. jatom < 1 .OR. jatom > natom) CYCLE
-         DO k_set = list_ref%elements(i_element)%set_bounds(1), &
-            list_ref%elements(i_element)%set_bounds(2)
-            iset = set_list_ref(k_set)%pair(1)
-            jset = set_list_ref(k_set)%pair(2)
-            IF (iset < 1 .OR. iset > max_set_global .OR. jset < 1 .OR. jset > max_set_global) THEN
-               n_unexpected = n_unexpected + 1
-               CALL report_pair_fail(iatom, jatom, iset, jset, 'reference set out of range', n_detail)
-               CYCLE
-            END IF
-            ref_mask(iatom, jatom, iset, jset) = .TRUE.
-            n_ref_sets = n_ref_sets + 1
-         END DO
-      END DO
+         IF (iatom < latom) THEN
+            offset_ad_set => x_data%set_offset(:, :, lkind, ikind)
+         ELSE
+            offset_ad_set => x_data%set_offset(:, :, ikind, lkind)
+         END IF
+         IF (iatom < katom) THEN
+            offset_ac_set => x_data%set_offset(:, :, kkind, ikind)
+         ELSE
+            offset_ac_set => x_data%set_offset(:, :, ikind, kkind)
+         END IF
 
-      ! Coverage: every set pair the reference kept must reappear, under its %global_set image, in every
-      ! (la, lb) block that has an image of it. Finding the set pair proves the atom pair is there too, so
-      ! atom-pair coverage needs no separate test.
-      DO i_element = 1, n_ref_atoms
-         IF (list_ref%elements(i_element)%set_bounds(1) > &
-             list_ref%elements(i_element)%set_bounds(2)) CYCLE
-         iatom = list_ref%elements(i_element)%pair(1)
-         jatom = list_ref%elements(i_element)%pair(2)
-         ikind = kind_of(iatom)
-         jkind = kind_of(jatom)
-         IF (iatom < 1 .OR. iatom > natom .OR. jatom < 1 .OR. jatom > natom) CYCLE
-         DO k_set = list_ref%elements(i_element)%set_bounds(1), &
-            list_ref%elements(i_element)%set_bounds(2)
-            iset = set_list_ref(k_set)%pair(1)
-            jset = set_list_ref(k_set)%pair(2)
-            IF (iset < 1 .OR. iset > max_set_global .OR. jset < 1 .OR. jset > max_set_global) CYCLE
-            DO la = 0, l_max
-               iset_l = lset_of(ikind, la, iset)
-               IF (iset_l == 0) CYCLE
-               DO lb = 0, l_max
-                  jset_l = lset_of(jkind, lb, jset)
-                  IF (jset_l == 0) CYCLE
-                  n_all = n_all + 1
-                  ! the builder stores the (la, lb) block transposed, at atom_pairs(lb, la)
-                  i_match = find_atom_pair(atom_pairs(lb, la), iatom, jatom)
-                  IF (i_match == 0) THEN
-                     n_absent = n_absent + 1
-                     CALL report_pair_fail(iatom, jatom, la, lb, 'atom pair absent from per-l list', &
-                                           n_detail)
-                     CYCLE
-                  END IF
-                  ilo = atom_pairs(lb, la)%atom_list(i_match)%set_bounds(1)
-                  ihi = atom_pairs(lb, la)%atom_list(i_match)%set_bounds(2)
-                  IF (find_set_pair(atom_pairs(lb, la), ilo, ihi, iset_l, jset_l) == 0) THEN
-                     n_missing = n_missing + 1
-                     CALL report_pair_fail(iatom, jatom, la, lb, 'set pair absent from per-l list', &
-                                           n_detail)
-                  ELSE
-                     n_found = n_found + 1
-                  END IF
-               END DO
-            END DO
-         END DO
-      END DO
-
-      ! No superset: every per-l set pair must map back through %global_set to a set pair the reference kept
-      ! for the same atom pair. Together with the totals this says "cover", not "superset".
-      DO la = 0, l_max
-         DO lb = 0, l_max
-            ASSOCIATE (ll_list => atom_pairs(lb, la))
-               DO i_element = 1, INT(ll_list%atom_list_size)
-                  iatom = ll_list%atom_list(i_element)%atom1%atom_idx
-                  jatom = ll_list%atom_list(i_element)%atom2%atom_idx
-                  IF (iatom < 1 .OR. iatom > natom .OR. jatom < 1 .OR. jatom > natom) CYCLE
-                  ikind = kind_of(iatom)
-                  jkind = kind_of(jatom)
-                  DO ilo = ll_list%atom_list(i_element)%set_bounds(1), &
-                     ll_list%atom_list(i_element)%set_bounds(2)
-                     iset_l = ll_list%set_list(ilo)%set1
-                     jset_l = ll_list%set_list(ilo)%set2
-                     n_l_sets = n_l_sets + 1
-                     IF (iset_l < 1 .OR. jset_l < 1 .OR. &
-                         iset_l > SIZE(basis_parameter_l(ikind, la)%global_set) .OR. &
-                         jset_l > SIZE(basis_parameter_l(jkind, lb)%global_set)) THEN
-                        n_unexpected = n_unexpected + 1
-                        CALL report_pair_fail(iatom, jatom, la, lb, 'per-l set out of range', n_detail)
-                        CYCLE
-                     END IF
-                     iset = basis_parameter_l(ikind, la)%global_set(iset_l)
-                     jset = basis_parameter_l(jkind, lb)%global_set(jset_l)
-                     IF (iset < 1 .OR. jset < 1 .OR. iset > max_set_global .OR. &
-                         jset > max_set_global .OR. .NOT. ref_mask(iatom, jatom, iset, jset)) THEN
-                        n_unexpected = n_unexpected + 1
-                        CALL report_pair_fail(iatom, jatom, la, lb, 'per-l set pair not in reference', &
-                                              n_detail)
-                     END IF
-                  END DO
-               END DO
+         DO iset_quartet = 1, SIZE(atom_quartet%shellset_ids, 2)
+            iset = atom_quartet%shellset_ids(1, iset_quartet) + 1
+            jset = atom_quartet%shellset_ids(2, iset_quartet) + 1
+            kset = atom_quartet%shellset_ids(3, iset_quartet) + 1
+            lset = atom_quartet%shellset_ids(4, iset_quartet) + 1
+            ASSOCIATE (isetg => bas_lai%global_set(iset), &
+                       jsetg => bas_lbj%global_set(jset), &
+                       ksetg => bas_lck%global_set(kset), &
+                       lsetg => bas_ldl%global_set(lset), &
+                       ishlg => bas_lai%global_shl(atom_quartet%shellset_ids(5, iset_quartet) + 1, iset), &
+                       jshlg => bas_lbj%global_shl(atom_quartet%shellset_ids(6, iset_quartet) + 1, jset), &
+                       kshlg => bas_lck%global_shl(atom_quartet%shellset_ids(7, iset_quartet) + 1, kset), &
+                       lshlg => bas_ldl%global_shl(atom_quartet%shellset_ids(8, iset_quartet) + 1, lset))
+               nsgfa = basis_parameter(ikind)%nsgf(isetg)
+               nsgfb = basis_parameter(jkind)%nsgf(jsetg)
+               nsgfc = basis_parameter(kkind)%nsgf(ksetg)
+               nsgfd = basis_parameter(lkind)%nsgf(lsetg)
+               CPASSERT(ishlg > 0)
+               CPASSERT(jshlg > 0)
+               CPASSERT(kshlg > 0)
+               CPASSERT(lshlg > 0)
+               a_off = basis_parameter(ikind)%first_sgf(ishlg, isetg) - basis_parameter(ikind)%first_sgf(1, isetg)
+               b_off = basis_parameter(jkind)%first_sgf(jshlg, jsetg) - basis_parameter(jkind)%first_sgf(1, jsetg)
+               c_off = basis_parameter(kkind)%first_sgf(kshlg, ksetg) - basis_parameter(kkind)%first_sgf(1, ksetg)
+               d_off = basis_parameter(lkind)%first_sgf(lshlg, lsetg) - basis_parameter(lkind)%first_sgf(1, lsetg)
+               CPASSERT(a_off + nso(la) <= nsgfa)
+               CPASSERT(b_off + nso(lb) <= nsgfb)
+               CPASSERT(c_off + nso(lc) <= nsgfc)
+               CPASSERT(d_off + nso(ld) <= nsgfd)
+               IF (.NOT. is_anti_symmetric) THEN
+                  CALL update_fock_matrix( &
+                     nso(la), nso(lb), nso(lc), nso(ld), &
+                     fac, symm_fac, density, ks, atom_quartet%integrals(:, iset_quartet), &
+                     pbd, pbc, pad, pac, kbd, kbc, kad, kac, &
+                     iatom, jatom, katom, latom, isetg, jsetg, ksetg, lsetg, &
+                     offset_bd_set, offset_bc_set, offset_ad_set, offset_ac_set, &
+                     x_data%atomic_block_offset(jatom, latom), &
+                     x_data%atomic_block_offset(jatom, katom), &
+                     x_data%atomic_block_offset(iatom, latom), &
+                     x_data%atomic_block_offset(iatom, katom), &
+                     nsgfa, nsgfb, nsgfc, nsgfd, a_off, b_off, c_off, d_off)
+               ELSE
+                  CALL update_fock_matrix_as( &
+                     nso(la), nso(lb), nso(lc), nso(ld), &
+                     fac, symm_fac, density, ks, atom_quartet%integrals(:, iset_quartet), &
+                     pbd, pbc, pad, pac, kbd, kbc, kad, kac, &
+                     iatom, jatom, katom, latom, isetg, jsetg, ksetg, lsetg, &
+                     offset_bd_set, offset_bc_set, offset_ad_set, offset_ac_set, &
+                     x_data%atomic_block_offset(jatom, latom), &
+                     x_data%atomic_block_offset(jatom, katom), &
+                     x_data%atomic_block_offset(iatom, latom), &
+                     x_data%atomic_block_offset(iatom, katom), &
+                     nsgfa, nsgfb, nsgfc, nsgfd, a_off, b_off, c_off, d_off)
+               END IF
             END ASSOCIATE
          END DO
-      END DO
-
-      verdict = 'PASS'
-      IF (n_absent /= 0 .OR. n_missing /= 0 .OR. n_unexpected /= 0 .OR. &
-          n_dup_images /= 0 .OR. n_nsgfl /= 0) verdict = 'FAIL'
-      ! expect == found == per_l_sets states the cover is exact, not merely a superset
-      WRITE (line, '(A,2(1X,A,I0),1X,A,A,14(1X,A,I0))') 'HFXPAIRLIST', 'irep=', irep, 'ispin=', ispin, &
-         'verdict=', TRIM(verdict), 'ref_atoms=', n_ref_atoms, 'ref_sets=', n_ref_sets, &
-         'expect=', n_all, 'found=', n_found, 'per_l_sets=', n_l_sets, 'absent=', n_absent, &
-         'missing=', n_missing, 'unexpected=', n_unexpected, 'dup_images=', n_dup_images, &
-         'nsgfl_mismatch=', n_nsgfl, 'all_screened=', n_all_screened, 'natom=', natom, &
-         'l_max=', l_max, 'max_set=', max_set_global
-      PRINT '(A)', TRIM(line)
-
-      ! atom_pairs belongs to the caller, which also frees it
-      DEALLOCATE (all_pairs, lset_of, ref_mask, set_list_ref)
-
-   CONTAINS
-
-! **************************************************************************************************
-!> Count a mismatch and itemise the first few
-      SUBROUTINE report_pair_fail(i1, i2, i3, i4, what, n_detail)
-         INTEGER, INTENT(IN) :: i1
-         INTEGER, INTENT(IN) :: i2
-         INTEGER, INTENT(IN) :: i3
-         INTEGER, INTENT(IN) :: i4
-         CHARACTER(LEN=*), INTENT(IN) :: what
-         INTEGER, INTENT(INOUT) :: n_detail
-         IF (n_detail < 8) THEN
-            n_detail = n_detail + 1
-            WRITE (line, '(A,4(1X,A,I0),1X,A,A)') 'HFXPAIRFAIL', 'i=', i1, 'j=', i2, &
-               'la=', i3, 'lb=', i4, '->', TRIM(what)
-            PRINT '(A)', TRIM(line)
-         END IF
-      END SUBROUTINE report_pair_fail
-
-! **************************************************************************************************
-!> Index of the atom pair (iatom, jatom) in one per-l list, 0 if absent
-      INTEGER FUNCTION find_atom_pair(pair_list, iatom, jatom)
-
-         TYPE(hfx_libheric_atom_pair_list_type), INTENT(IN) :: pair_list
-         INTEGER, INTENT(IN) :: iatom
-         INTEGER, INTENT(IN) :: jatom
-
-         INTEGER :: i
-
-         find_atom_pair = 0
-         IF (.NOT. ALLOCATED(pair_list%atom_list)) RETURN
-         DO i = 1, INT(MIN(pair_list%atom_list_size, INT(SIZE(pair_list%atom_list), int_8)))
-            IF (pair_list%atom_list(i)%atom1%atom_idx == iatom .AND. &
-                pair_list%atom_list(i)%atom2%atom_idx == jatom) THEN
-               find_atom_pair = i
-               RETURN
-            END IF
-         END DO
-
-      END FUNCTION find_atom_pair
-
-! **************************************************************************************************
-!> 1 if the set pair (iset_l, jset_l) occurs in pair_list%set_list(ilow:ihigh), 0 if not. Takes the whole
-!> block rather than its set_list: hfx_libheric_set_pair_type is private in hfx_pair_list_methods, and the
-!> bounds index a flat list shared by all atom pairs of the block, so the block is the natural unit.
-      INTEGER FUNCTION find_set_pair(pair_list, ilow, ihigh, iset_l, jset_l)
-
-         TYPE(hfx_libheric_atom_pair_list_type), INTENT(IN) :: pair_list
-         INTEGER(int_8), INTENT(IN) :: ilow
-         INTEGER(int_8), INTENT(IN) :: ihigh
-         INTEGER, INTENT(IN) :: iset_l
-         INTEGER, INTENT(IN) :: jset_l
-
-         INTEGER(int_8) :: i
-
-         find_set_pair = 0
-         DO i = MAX(ilow, 1_int_8), MIN(ihigh, INT(SIZE(pair_list%set_list), int_8))
-            IF (pair_list%set_list(i)%set1 == iset_l .AND. pair_list%set_list(i)%set2 == jset_l) THEN
-               find_set_pair = INT(i)
-               RETURN
-            END IF
-         END DO
-
-      END FUNCTION find_set_pair
-
-   END SUBROUTINE hfx_libheric_verify_pair_lists
+      END ASSOCIATE
+   END SUBROUTINE hfx_libheric_digest_atom_quartet
 
    #:include "hfx_get_pmax_val.fypp"
 

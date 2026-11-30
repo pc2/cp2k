@@ -108,21 +108,25 @@ MODULE hfx_libheric_wrapper
 CONTAINS
 
 ! **************************************************************************************************
-!> \brief ...
-!> \param max_set ...
-!> \param nkind ...
-!> \param l_max ...
-!> \param basis_parameter_l ...
-!> \param cell_mat ...
-!> \param acc_dev ...
-!> \param particle_set ...
-!> \param mem_available ...
-!> \param compute_raw_cartesian ...
-!> \param ctx_handles ...
+!> \brief packs atom centers and CP2K's basis sets into compact arrays to initialize libheric
+!> \param max_set maximum number of sets in any basis_parameter_l
+!> \param nkind number of atom kinds
+!> \param l_max maximum angular momentum to consider
+!> \param basis_parameter_l libheric basis sets (one per angular momentum and atom kind)
+!> \param cell_mat hmat of the simulation cell
+!> \param acc_dev selected accelerator device description
+!> \param particle_set list of atom centers and kinds
+!> \param mem_available memory libheric may use, in bytes
+!> \param eps_schwarz Schwarz screening threshold
+!> \param eps_storage_scaling factor turning eps_schwarz into the threshold for screening the integral storage
+!> \param compute_raw_cartesian if true, libheric stores raw (unnormalized and uncontracted)
+!>        cartesian integrals instead of contracted spherical ones
+!> \param ctx_handles libheric accelerator contexts (one per core of acc_dev)
 ! **************************************************************************************************
    SUBROUTINE hfx_libheric_create_accelerator_contexts(max_set, nkind, l_max, basis_parameter_l, &
                                                        cell_mat, acc_dev, particle_set, &
-                                                       mem_available, compute_raw_cartesian, ctx_handles)
+                                                       mem_available, eps_schwarz, eps_storage_scaling, &
+                                                       compute_raw_cartesian, ctx_handles)
       INTEGER, INTENT(IN)                              :: max_set, nkind, l_max
       TYPE(hfx_libheric_basis_type), &
          DIMENSION(nkind, 0:l_max), TARGET, INTENT(IN) :: basis_parameter_l
@@ -130,6 +134,7 @@ CONTAINS
       TYPE(hfx_libheric_acc_device), INTENT(IN)        :: acc_dev
       TYPE(particle_type), DIMENSION(:), INTENT(IN)    :: particle_set
       INTEGER(int_8), INTENT(IN)                       :: mem_available
+      REAL(dp), INTENT(IN)                             :: eps_schwarz, eps_storage_scaling
       LOGICAL, INTENT(IN)                              :: compute_raw_cartesian
       TYPE(hfx_libheric_accelerator_context), &
          DIMENSION(:), ALLOCATABLE, INTENT(OUT)        :: ctx_handles
@@ -201,6 +206,8 @@ CONTAINS
       internal_compute_raw_cartesian = LOGICAL(compute_raw_cartesian, KIND=C_BOOL)
       CALL hfx_libheric_allocate_accelerator_contexts(ctx_handles(1), acc_dev, SIZE(ctx_handles), &
                                                       mem_available, &
+                                                      eps_schwarz, &
+                                                      eps_storage_scaling, &
                                                       internal_compute_raw_cartesian, &
                                                       cell_mat, atom_positions, atom_kinds, &
                                                       exponents, coefficients, &
@@ -215,6 +222,8 @@ CONTAINS
       MARK_USED(acc_dev)
       MARK_USED(particle_set)
       MARK_USED(mem_available)
+      MARK_USED(eps_schwarz)
+      MARK_USED(eps_storage_scaling)
       MARK_USED(compute_raw_cartesian)
       MARK_USED(ctx_handles)
 #endif
@@ -296,11 +305,8 @@ CONTAINS
       TYPE(hfx_libheric_accelerator_context), &
          INTENT(INOUT)                                   :: ctx
       INTEGER, INTENT(IN)                                :: op_id
-      REAL(dp), INTENT(IN)                               :: omega
-      REAL(dp), INTENT(IN)                               :: cutoff_radius
-      REAL(dp), INTENT(IN)                               :: scale_coulomb
-      REAL(dp), INTENT(IN)                               :: scale_longrange
-      REAL(dp), INTENT(IN)                               :: scale_gaussian
+      REAL(dp), INTENT(IN)                               :: omega, cutoff_radius, scale_coulomb, &
+                                                            scale_longrange, scale_gaussian
 
       MARK_USED(ctx)
       MARK_USED(op_id)
