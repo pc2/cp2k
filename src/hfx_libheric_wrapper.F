@@ -85,15 +85,15 @@ MODULE hfx_libheric_wrapper
    END TYPE hfx_libheric_accelerator_context
 
    TYPE hfx_libheric_acc_kind
-      CHARACTER(len=default_string_length) :: name = ""
-      CHARACTER(len=default_string_length) :: type = ""
-      CHARACTER(len=default_string_length) :: library = ""
+      CHARACTER(LEN=default_string_length) :: name = ""
+      CHARACTER(LEN=default_string_length) :: type = ""
+      CHARACTER(LEN=default_string_length) :: library = ""
    END TYPE hfx_libheric_acc_kind
 
    TYPE hfx_libheric_acc_device
-      CHARACTER(len=default_string_length) :: name = ""
-      CHARACTER(len=default_string_length) :: bdf = ""
-      CHARACTER(len=default_string_length) :: cpu_name = ""
+      CHARACTER(LEN=default_string_length) :: name = ""
+      CHARACTER(LEN=default_string_length) :: bdf = ""
+      CHARACTER(LEN=default_string_length) :: cpu_name = ""
       INTEGER                              :: num_cores = 0
       TYPE(hfx_libheric_acc_kind)          :: kind
    END TYPE hfx_libheric_acc_device
@@ -127,27 +127,27 @@ CONTAINS
                                                        cell_mat, acc_dev, particle_set, &
                                                        mem_available, eps_schwarz, eps_storage_scaling, &
                                                        compute_raw_cartesian, ctx_handles)
-      INTEGER, INTENT(IN)                              :: max_set, nkind, l_max
+      INTEGER, INTENT(IN)                                :: max_set, nkind, l_max
       TYPE(hfx_libheric_basis_type), &
          DIMENSION(nkind, 0:l_max), TARGET, INTENT(IN) :: basis_parameter_l
-      REAL(dp), DIMENSION(3, 3), INTENT(IN)            :: cell_mat
-      TYPE(hfx_libheric_acc_device), INTENT(IN)        :: acc_dev
-      TYPE(particle_type), DIMENSION(:), INTENT(IN)    :: particle_set
-      INTEGER(int_8), INTENT(IN)                       :: mem_available
-      REAL(dp), INTENT(IN)                             :: eps_schwarz, eps_storage_scaling
-      LOGICAL, INTENT(IN)                              :: compute_raw_cartesian
+      REAL(dp), DIMENSION(3, 3), INTENT(IN)              :: cell_mat
+      TYPE(hfx_libheric_acc_device), INTENT(IN)          :: acc_dev
+      TYPE(particle_type), DIMENSION(:), INTENT(IN)      :: particle_set
+      INTEGER(int_8), INTENT(IN)                         :: mem_available
+      REAL(dp), INTENT(IN)                               :: eps_schwarz, eps_storage_scaling
+      LOGICAL, INTENT(IN)                                :: compute_raw_cartesian
       TYPE(hfx_libheric_accelerator_context), &
          DIMENSION(:), ALLOCATABLE, INTENT(OUT)        :: ctx_handles
 #if defined(__LIBHERIC)
       INTEGER                                  :: i, ikind, iset, &
                                                   ishell, l, coeff_ctr, n_coeff, &
                                                   iexp, exp_ctr, n_exp, natom
-      LOGICAL(C_BOOL)                          :: internal_compute_raw_cartesian
-      INTEGER, DIMENSION(:), ALLOCATABLE       :: atom_kinds
-      INTEGER, DIMENSION(:, :), ALLOCATABLE    :: kind_nset
-      INTEGER, DIMENSION(:, :, :), ALLOCATABLE :: set_nexp, set_nshl
-      REAL(dp), DIMENSION(:, :), ALLOCATABLE   :: atom_positions
-      REAL(dp), DIMENSION(:), ALLOCATABLE      :: exponents, coefficients
+      LOGICAL(C_BOOL)                                    :: internal_compute_raw_cartesian
+      INTEGER, DIMENSION(:), ALLOCATABLE                 :: atom_kinds
+      INTEGER, DIMENSION(:, :), ALLOCATABLE              :: kind_nset
+      INTEGER, DIMENSION(:, :, :), ALLOCATABLE           :: set_nexp, set_nshl
+      REAL(dp), DIMENSION(:, :), ALLOCATABLE             :: atom_positions
+      REAL(dp), DIMENSION(:), ALLOCATABLE                :: exponents, coefficients
 
       CPASSERT(l_max <= LIBHERIC_MAX_AM)
       natom = SIZE(particle_set)

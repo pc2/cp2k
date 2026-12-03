@@ -27,21 +27,84 @@ MODULE ri_rs_utils
                                               qs_kind_type
    USE ri_rs_types,                     ONLY: ri_rs_env,&
                                               rirs_grid_type
+   USE util,                            ONLY: sort
 #include "./base/base_uses.f90"
 
    IMPLICIT NONE
    PRIVATE
 
-   PUBLIC :: evaluate_ao_basis_on_points, evaluate_ao_on_points, &
-             collect_cluster_grid_points, get_rirs_cluster_atoms, min_screening_exponent, precompute_ri_rs_radii, &
-             filter_grid_to_voronoi, get_local_l_range, write_ri_rs_progress
+   PUBLIC :: evaluate_ao_basis_on_points, evaluate_ao_on_points, collect_cluster_grid_points, &
+             get_rirs_cluster_atoms, min_screening_exponent, precompute_ri_rs_radii, &
+             filter_grid_to_voronoi, get_local_l_range, write_ri_rs_progress, &
+             make_translation_map, ri_rs_translation_map_type
 
-   CHARACTER(len=*), PARAMETER, PRIVATE :: moduleN = 'ri_rs_utils'
+   CHARACTER(LEN=*), PARAMETER, PRIVATE :: moduleN = 'ri_rs_utils'
+
+   ! Cells with the same mesh residue differ only by the sign of the half-mesh twist.
+   TYPE ri_rs_translation_map_type
+      INTEGER, ALLOCATABLE :: cells(:, :), slot(:)
+      INTEGER :: n_stored = 0
+      LOGICAL :: separate_gamma = .FALSE.
+   END TYPE ri_rs_translation_map_type
 
    ! Automatic cluster radius in units of the nearest interatomic distance.
    REAL(KIND=dp), PARAMETER :: cluster_radius_per_nearest = 1.4_dp
+   ! Maximum number of atoms, centre atom included, of an automatic cluster beyond the first shell;
+   ! equidistant atoms (relative tolerance) form one shell that enters completely or not at all.
+   INTEGER, PARAMETER :: max_atoms_automatic_cluster = 8
+   REAL(KIND=dp), PARAMETER :: shell_distance_tolerance = 1.0E-3_dp
 
 CONTAINS
+
+! **************************************************************************************************
+!> \brief Map physical translations to signed mesh slots. A positive identity map retains explicit cells.
+!> \param physical Integer image translations in the original integral domain.
+!> \param map Mesh representatives, signed slots and number of output blocks.
+!> \param mesh Regular reciprocal mesh size.
+!> \param qpoints Actual reciprocal coordinates in lattice units.
+! **************************************************************************************************
+   SUBROUTINE make_translation_map(physical, map, mesh, qpoints)
+      INTEGER, INTENT(IN)                                :: physical(:, :)
+      TYPE(ri_rs_translation_map_type), INTENT(OUT)      :: map
+      INTEGER, INTENT(IN), OPTIONAL                      :: mesh(3)
+      REAL(dp), INTENT(IN), OPTIONAL                     :: qpoints(:, :)
+
+      INTEGER                                            :: bin, half_shift(3), i, ix, iy, iz, &
+                                                            residue(3), wrap(3)
+      INTEGER(int_8)                                     :: mesh_size
+      REAL(dp)                                           :: scaled(3)
+
+      map%n_stored = SIZE(physical, 2)
+      ALLOCATE (map%slot(map%n_stored))
+      map%slot(:) = [(i, i=1, map%n_stored)]
+      IF (.NOT. PRESENT(mesh) .OR. .NOT. PRESENT(qpoints)) RETURN
+      IF (ANY(mesh < 1) .OR. SIZE(qpoints, 2) == 0) RETURN
+      mesh_size = PRODUCT(INT(mesh, int_8))
+      IF (mesh_size + 1 >= map%n_stored) RETURN
+      half_shift = MODULO(NINT(2.0_dp*mesh*qpoints(:, 1)), 2)
+      DO i = 1, SIZE(qpoints, 2)
+         scaled = mesh*qpoints(:, i) - 0.5_dp*half_shift
+         IF (ANY(ABS(scaled - ANINT(scaled)) > 128.0_dp*EPSILON(1.0_dp)*MAXVAL(mesh))) RETURN
+      END DO
+      ALLOCATE (map%cells(3, INT(mesh_size)))
+      bin = 0
+      DO iz = 0, mesh(3) - 1
+         DO iy = 0, mesh(2) - 1
+            DO ix = 0, mesh(1) - 1
+               bin = bin + 1
+               map%cells(:, bin) = [ix, iy, iz]
+            END DO
+         END DO
+      END DO
+      DO i = 1, SIZE(physical, 2)
+         residue = MODULO(physical(:, i), mesh)
+         wrap = (physical(:, i) - residue)/mesh
+         bin = 1 + residue(1) + mesh(1)*(residue(2) + mesh(2)*residue(3))
+         map%slot(i) = (1 - 2*MODULO(DOT_PRODUCT(half_shift, wrap), 2))*bin
+      END DO
+      map%separate_gamma = ANY(map%slot < 0)
+      map%n_stored = INT(mesh_size) + MERGE(1, 0, map%separate_gamma)
+   END SUBROUTINE make_translation_map
 
 ! **************************************************************************************************
 !> \brief Compute per-atom AO and RI basis radii from the most diffuse Gaussian
@@ -187,10 +250,15 @@ CONTAINS
 !> Every image is identified by its reference-cell atom and integer cell translation. Thus, the
 !> same atom can occur more than once in a small periodic cell. The central atom is returned first;
 !> the remaining images follow in atom-major, relative-image-minor order.
+!> The automatic cluster (negative radius) takes the centre atom, its whole first shell of nearest
+!> neighbors, and further whole shells within 1.4 times the nearest-neighbor distance (for atoms
+!> other than H measured to the nearest atom other than H) in order of distance as long as the
+!> cluster has at most max_atoms_automatic_cluster atoms.
+!> A shell of equidistant images is never split.
 !> \param particle_set Atoms in the reference cell.
 !> \param cell Simulation cell and periodicity.
 !> \param icenter_atom Central atom in cell (0,0,0).
-!> \param radius Cluster radius; a negative value selects 1.4 times the nearest-neighbor distance.
+!> \param radius Cluster radius; a negative value selects the automatic cluster.
 !> \param atom_indices Reference-cell atom index for every image.
 !> \param cell_indices Integer cell translation for every image.
 !> \param centers Cartesian image centres.
@@ -207,14 +275,14 @@ CONTAINS
       REAL(KIND=dp), ALLOCATABLE, INTENT(OUT), OPTIONAL  :: centers(:, :)
       REAL(KIND=dp), INTENT(OUT), OPTIONAL               :: effective_radius
 
-      INTEGER                                            :: iatom, idim, image(3), image_max(3), &
-                                                            image_min(3), image_shift(3), ix, iy, &
-                                                            iz, max_images, nimages
-      INTEGER, ALLOCATABLE                               :: atom_work(:), cell_work(:, :)
+      INTEGER :: iatom, idim, iimage, image(3), image_max(3), image_min(3), image_shift(3), &
+         ishell_first, ishell_last, ix, iy, iz, max_images, nimages
+      INTEGER, ALLOCATABLE                               :: atom_work(:), cell_work(:, :), order(:)
+      LOGICAL, ALLOCATABLE                               :: in_cluster(:)
       REAL(KIND=dp)                                      :: center(3), center_atom(3), &
                                                             cluster_radius, delta(3), radius2, &
                                                             tolerance
-      REAL(KIND=dp), ALLOCATABLE                         :: center_work(:, :)
+      REAL(KIND=dp), ALLOCATABLE                         :: center_work(:, :), distance(:)
 
       cluster_radius = radius
       IF (radius < 0.0_dp) cluster_radius = automatic_cluster_radius(particle_set, cell, icenter_atom)
@@ -255,6 +323,39 @@ CONTAINS
             END DO
          END DO
       END DO
+      IF (radius < 0.0_dp) THEN
+         ! Sorted distances d_1 = 0 (centre) <= d_2 <= ...; a shell is a run of distances within
+         ! the tolerance of its first one. The first shell always enters; further shells are added
+         ! while the cluster has at most max_atoms_automatic_cluster atoms.
+         ALLOCATE (distance(nimages), order(nimages), in_cluster(nimages))
+         DO iimage = 1, nimages
+            distance(iimage) = NORM2(center_work(:, iimage) - center_atom)
+         END DO
+         CALL sort(distance, nimages, order)
+         in_cluster(:) = .FALSE.
+         in_cluster(order(1)) = .TRUE.
+         cluster_radius = 0.0_dp
+         ishell_first = 2
+         DO WHILE (ishell_first <= nimages)
+            ishell_last = ishell_first
+            DO WHILE (ishell_last < nimages)
+               IF (distance(ishell_last + 1) - distance(ishell_first) > &
+                   shell_distance_tolerance*distance(ishell_first)) EXIT
+               ishell_last = ishell_last + 1
+            END DO
+            IF (ishell_first > 2 .AND. ishell_last > max_atoms_automatic_cluster) EXIT
+            in_cluster(order(ishell_first:ishell_last)) = .TRUE.
+            cluster_radius = distance(ishell_last)
+            ishell_first = ishell_last + 1
+         END DO
+         IF (PRESENT(effective_radius)) effective_radius = cluster_radius
+         nimages = COUNT(in_cluster)
+         atom_work(:nimages) = PACK(atom_work(:SIZE(in_cluster)), in_cluster)
+         DO idim = 1, 3
+            cell_work(idim, :nimages) = PACK(cell_work(idim, :SIZE(in_cluster)), in_cluster)
+            center_work(idim, :nimages) = PACK(center_work(idim, :SIZE(in_cluster)), in_cluster)
+         END DO
+      END IF
       ALLOCATE (atom_indices(nimages), SOURCE=atom_work(:nimages))
       IF (PRESENT(cell_indices)) ALLOCATE (cell_indices(3, nimages), SOURCE=cell_work(:, :nimages))
       IF (PRESENT(centers)) ALLOCATE (centers(3, nimages), SOURCE=center_work(:, :nimages))
@@ -319,7 +420,7 @@ CONTAINS
          OPTIONAL                                        :: dphi
       REAL(KIND=dp), INTENT(IN), OPTIONAL                :: cutoff_squared
 
-      CHARACTER(len=*), PARAMETER :: routineN = 'evaluate_ao_on_points'
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'evaluate_ao_on_points'
 
       INTEGER                                            :: handle, ikind
       TYPE(gto_basis_set_type), POINTER                  :: basis
@@ -464,6 +565,8 @@ CONTAINS
 
 ! **************************************************************************************************
 !> \brief Resolve radius_A = 1.4 min_(B,T)!=(A,0) |R_B + T - R_A|, or zero for an isolated atom.
+!>        For a centre atom A other than hydrogen, hydrogen atoms B are left out of the minimum
+!>        when the system contains another atom that is not hydrogen.
 !>
 !> A wrapped interatomic displacement or a periodic cell vector supplies an upper bound on the
 !> nearest distance. Reciprocal-cell bounds enumerate every image inside that sphere, including
@@ -480,7 +583,9 @@ CONTAINS
       REAL(KIND=dp)                                      :: radius
 
       INTEGER                                            :: iatom, idim, image_max(3), ix, iy, iz
+      LOGICAL                                            :: skip_hydrogen
       REAL(KIND=dp)                                      :: delta(3), distance2, nearest2, upper2
+      LOGICAL, DIMENSION(SIZE(particle_set))             :: is_hydrogen
 
       CPASSERT(ASSOCIATED(particle_set))
       CPASSERT(ASSOCIATED(cell))
@@ -489,12 +594,22 @@ CONTAINS
          radius = 0.0_dp
          RETURN
       END IF
+      ! The radius is 1.4 times the distance to the nearest atom, so the cluster holds the direct
+      ! neighbours. A centre atom other than H measures this distance to the nearest atom other than H:
+      ! a surface Si atom with H at 1.48 Angstrom would otherwise get a radius of 2.07 Angstrom, a
+      ! cluster of its H atoms only, and lose its Si neighbours at 2.35 Angstrom (G0W0 gap of Si45H56
+      ! 351 meV off). H atoms keep the distance to their bonding partner.
+      DO iatom = 1, SIZE(particle_set)
+         is_hydrogen(iatom) = TRIM(particle_set(iatom)%atomic_kind%element_symbol) == "H"
+      END DO
+      skip_hydrogen = .NOT. is_hydrogen(icenter_atom) .AND. (ANY(cell%perd == 1) .OR. COUNT(.NOT. is_hydrogen) > 1)
       upper2 = HUGE(1.0_dp)
       DO idim = 1, 3
          IF (cell%perd(idim) == 1) upper2 = MIN(upper2, SUM(cell%hmat(:, idim)**2))
       END DO
       DO iatom = 1, SIZE(particle_set)
          IF (iatom == icenter_atom) CYCLE
+         IF (skip_hydrogen .AND. is_hydrogen(iatom)) CYCLE
          delta = pbc_stable(particle_set(iatom)%r - particle_set(icenter_atom)%r, cell)
          upper2 = MIN(upper2, SUM(delta**2))
       END DO
@@ -506,6 +621,7 @@ CONTAINS
       END DO
       nearest2 = upper2
       DO iatom = 1, SIZE(particle_set)
+         IF (skip_hydrogen .AND. is_hydrogen(iatom)) CYCLE
          delta = pbc_stable(particle_set(iatom)%r - particle_set(icenter_atom)%r, cell)
          DO iz = -image_max(3), image_max(3)
             DO iy = -image_max(2), image_max(2)

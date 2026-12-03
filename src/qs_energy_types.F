@@ -14,13 +14,14 @@
 MODULE qs_energy_types
 
    USE kinds,                           ONLY: dp
+   USE qs_mo_types,                     ONLY: mo_set_type
 #include "./base/base_uses.f90"
 
    IMPLICIT NONE
 
    PRIVATE
 
-   CHARACTER(len=*), PARAMETER, PRIVATE :: moduleN = 'qs_energy_types'
+   CHARACTER(LEN=*), PARAMETER, PRIVATE :: moduleN = 'qs_energy_types'
 
    TYPE qs_energy_type
       REAL(KIND=dp) :: core = 0.0_dp, &
@@ -92,7 +93,8 @@ MODULE qs_energy_types
 
    PUBLIC :: allocate_qs_energy, &
              deallocate_qs_energy, &
-             init_qs_energy
+             init_qs_energy, &
+             sum_kTS_and_efermi_over_spins
 
 CONTAINS
 
@@ -107,7 +109,7 @@ CONTAINS
 
       TYPE(qs_energy_type), POINTER                      :: qs_energy
 
-      CHARACTER(len=*), PARAMETER :: routineN = 'allocate_qs_energy'
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'allocate_qs_energy'
 
       INTEGER                                            :: handle
 
@@ -211,5 +213,29 @@ CONTAINS
       END IF
 
    END SUBROUTINE init_qs_energy
+
+! **************************************************************************************************
+!> \brief Smearing term -TS (sum over spins) and Fermi level (mean over spins) of the occupations
+!>        stored in the MO sets
+!> \param energy ...
+!> \param mos one MO set per spin
+! **************************************************************************************************
+   SUBROUTINE sum_kTS_and_efermi_over_spins(energy, mos)
+
+      TYPE(qs_energy_type), INTENT(INOUT)                :: energy
+      TYPE(mo_set_type), DIMENSION(:), INTENT(IN)        :: mos
+
+      INTEGER                                            :: ispin, nspin
+
+      nspin = SIZE(mos)
+      energy%kTS = 0.0_dp
+      energy%efermi = 0.0_dp
+      DO ispin = 1, nspin
+         energy%kTS = energy%kTS + mos(ispin)%kTS
+         energy%efermi = energy%efermi + mos(ispin)%mu
+      END DO
+      energy%efermi = energy%efermi/REAL(nspin, KIND=dp)
+
+   END SUBROUTINE sum_kTS_and_efermi_over_spins
 
 END MODULE qs_energy_types

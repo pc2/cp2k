@@ -61,7 +61,9 @@ list(
   qs_upf_inverse_augmentation.F
   qs_upf_inverse_core.F
   qs_upf_inverse_forces.F
+  qs_upf_inverse_gaussian.F
   qs_upf_inverse_grid.F
+  qs_upf_inverse_kpoints.F
   qs_upf_inverse_scf.F
   qs_upf_inverse_types.F
   qs_uspp_methods.F
@@ -251,16 +253,17 @@ list(
   gw_ri_rs_small_cell_full_kp_utils.F
   gw_auto_ri_generate_RI_basis.F
   gw_auto_ri_types.F
-  gw_compute_V_and_W.F
-  gw_nevanlinna.F
+  gw_utils_compute_V_and_W.F
   gw_utils_dbcsr.F
   gw_utils_fm.F
+  gw_utils_nevanlinna.F
   gw.F
   gw_tensor_large_cell_gamma.F
   gw_tensor_large_cell_gamma_static_cohsex.F
   gw_tensor_small_cell_full_kp.F
   gw_ri_rs_non_periodic.F
   gw_ri_rs_large_cell_gamma.F
+  gw_ri_rs_large_cell_gamma_q0_corr.F
   ri_rs_grid_from_file.F
   ri_rs_grid_initialization.F
   ri_rs_grid_optimization.F
@@ -690,6 +693,7 @@ list(
   qs_kinetic.F
   qs_kpoint_operators.F
   qs_kpoint_state.F
+  qs_kpoint_density_state.F
   qs_kpp1_env_methods.F
   qs_kpp1_env_types.F
   qs_ks_apply_restraints.F
@@ -1546,7 +1550,6 @@ list(
   base/machine_cpuid.c
   base/machine_memory.c
   base/openmp_trace.c
-  base/openmp_trace.c
   common/cp_data_dir.c)
 
 list(
@@ -1667,6 +1670,7 @@ set(CP2K_PROGS_F
     common/memory_utilities_unittest.F
     common/parallel_rng_types_unittest.F
     pseudopotentials/upf_inverse_unittest.F
+    fm/cp_cfm_diag_unittest.F
     pseudopotentials/atom_upf_unittest.F
     xc/xc_semilocal_unittest.F
     pseudopotentials/upf_projector_integrals_unittest.F

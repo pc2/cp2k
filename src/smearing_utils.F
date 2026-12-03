@@ -51,7 +51,7 @@ MODULE smearing_utils
    PUBLIC :: smearing_separate_spin, smearing_spin_targets
    PRIVATE :: cite_smearing
 
-   CHARACTER(len=*), PARAMETER, PRIVATE :: moduleN = 'smearing_utils'
+   CHARACTER(LEN=*), PARAMETER, PRIVATE :: moduleN = 'smearing_utils'
    INTEGER, PARAMETER, PRIVATE                           :: BISECT_MAX_ITER = 400
    INTEGER, PARAMETER, PRIVATE                           :: NEWTON_MAX_ITER = 50
    INTEGER, PARAMETER, PRIVATE                           :: NEWTON_MAX_BACKTRACK = 20
@@ -568,6 +568,13 @@ CONTAINS
          de = 10.0_dp*sigma
       END SELECT
       de = MAX(de, 0.5_dp)
+      ! Keep the empty endpoint exact instead of bisecting to the lowest eigenvalue.
+      IF (nel == 0.0_dp) THEN
+         f = 0.0_dp
+         kTS = 0.0_dp
+         mu = MINVAL(e) - de
+         RETURN
+      END IF
 
       ! Bisection with bisect_method
       mu_min = MINVAL(e) - de
@@ -710,6 +717,13 @@ CONTAINS
          de = 10.0_dp*sigma
       END SELECT
       de = MAX(de, 0.5_dp)
+      ! Keep the empty endpoint exact instead of bisecting to the lowest eigenvalue.
+      IF (nel == 0.0_dp) THEN
+         f = 0.0_dp
+         kTS = 0.0_dp
+         mu = MINVAL(e) - de
+         RETURN
+      END IF
 
       ! Bisection with bisect_method
       mu_min = MINVAL(e) - de
@@ -926,7 +940,7 @@ CONTAINS
       INTEGER, INTENT(IN), OPTIONAL                      :: estate
       REAL(KIND=dp), INTENT(IN), OPTIONAL                :: festate
 
-      CHARACTER(len=*), PARAMETER                        :: routineN = 'SmearFixedDeriv'
+      CHARACTER(LEN=*), PARAMETER                        :: routineN = 'SmearFixedDeriv'
 
       INTEGER                                            :: handle, i, j, Nstate
       REAL(KIND=dp)                                      :: Gsum
@@ -1000,7 +1014,7 @@ CONTAINS
       INTEGER, INTENT(IN), OPTIONAL                      :: estate
       REAL(KIND=dp), INTENT(IN), OPTIONAL                :: festate
 
-      CHARACTER(len=*), PARAMETER                        :: routineN = 'SmearFixedDerivMV'
+      CHARACTER(LEN=*), PARAMETER                        :: routineN = 'SmearFixedDerivMV'
 
       INTEGER                                            :: handle, i, Nstate
       REAL(KIND=dp)                                      :: gdotv, Gsum

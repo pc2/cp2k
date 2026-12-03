@@ -12,19 +12,19 @@
 ! **************************************************************************************************
 MODULE input_cp2k_ri_rs
 !&<
-   USE bibliography,                    ONLY: Duchemin2019, &
+   USE bibliography,                    ONLY: Duchemin2019,&
                                               Duchemin2021
    USE cp_units,                        ONLY: cp_unit_to_cp2k
-   USE input_constants,                 ONLY: ri_rs_d_lP_analytic, &
-                                              ri_rs_d_lP_auto, &
+   USE input_constants,                 ONLY: ri_rs_d_lP_analytic,&
+                                              ri_rs_d_lP_auto,&
                                               ri_rs_d_lP_numeric
-   USE input_keyword_types,             ONLY: keyword_create, &
-                                              keyword_release, &
+   USE input_keyword_types,             ONLY: keyword_create,&
+                                              keyword_release,&
                                               keyword_type
-   USE input_section_types,             ONLY: section_add_keyword, &
-                                              section_add_subsection, &
-                                              section_create, &
-                                              section_release, &
+   USE input_section_types,             ONLY: section_add_keyword,&
+                                              section_add_subsection,&
+                                              section_create,&
+                                              section_release,&
                                               section_type
    USE input_val_types,                 ONLY: real_t
    USE kinds,                           ONLY: dp
@@ -35,7 +35,7 @@ MODULE input_cp2k_ri_rs
    IMPLICIT NONE
    PRIVATE
 
-   CHARACTER(len=*), PARAMETER, PRIVATE :: moduleN = 'input_cp2k_ri_rs'
+   CHARACTER(LEN=*), PARAMETER, PRIVATE :: moduleN = 'input_cp2k_ri_rs'
 
    PUBLIC :: add_eps_filter_keyword, &
              add_minimax_keywords, &
@@ -116,8 +116,9 @@ CONTAINS
       CALL keyword_create(keyword, __LOCATION__, name="REGULARIZATION_RI", &
                           description="Regularization applied to the RI fitting matrix $M_{PQ}$ of RPA "// &
                           "and GW. A negative value selects the context-dependent default: "// &
-                          "zero for molecules, 1.0E-4 for periodic RI-RS RPA and GW and 1.0E-2 "// &
-                          "for other periodic systems.", &
+                          "zero for molecules, 1.0E-4 for periodic RI-RS RPA and GW with k-points, "// &
+                          "1.0E-8 for periodic Gamma-only RI-RS GW and 1.0E-2 for other periodic "// &
+                          "systems.", &
                           usage="REGULARIZATION_RI 1.0E-4", &
                           default_r_val=-1.0_dp)
       CALL section_add_keyword(section, keyword)
@@ -128,8 +129,8 @@ CONTAINS
                           "Coulomb operator. The larger the cutoff radius, the faster "// &
                           "converges the resolution of the identity (RI) with respect to the "// &
                           "RI basis set size. Larger cutoff radius means higher computational "// &
-                          "cost. Not used in periodic RI-RS RPA and GW with k-points, where "// &
-                          "RI_CUTOFF_ATTENUATION sets the RI metric.", &
+                          "cost. Not used in periodic RI-RS RPA and GW, with k-points or "// &
+                          "Gamma-only, where RI_CUTOFF_ATTENUATION sets the RI metric.", &
                           usage="CUTOFF_RADIUS_RI 3.0", &
                           default_r_val=cp_unit_to_cp2k(value=3.0_dp, unit_str="angstrom"), &
                           type_of_var=real_t, unit_str="angstrom")
@@ -138,10 +139,12 @@ CONTAINS
 
       CALL keyword_create(keyword, __LOCATION__, name="RI_CUTOFF_ATTENUATION", &
                           description="Positive attenuation omega (in inverse bohr) of the "// &
-                          "erfc(omega*r)/r RI metric used by periodic RI-RS RPA and GW with k-points. "// &
-                          "The default is 0.3 bohr^-1. Other GW implementations use "// &
-                          "the truncated Coulomb metric set by CUTOFF_RADIUS_RI.", &
-                          usage="RI_CUTOFF_ATTENUATION 0.3", default_r_val=0.3_dp, &
+                          "erfc(omega*r)/r RI metric used by periodic RI-RS RPA and GW, with "// &
+                          "k-points or Gamma-only. A negative value selects the default: "// &
+                          "0.3 bohr^-1 with k-points and 0.8 bohr^-1 for Gamma-only RI-RS GW. "// &
+                          "Other GW implementations use the truncated Coulomb metric set by "// &
+                          "CUTOFF_RADIUS_RI.", &
+                          usage="RI_CUTOFF_ATTENUATION 0.3", default_r_val=-1.0_dp, &
                           type_of_var=real_t, unit_str="bohr^-1")
       CALL section_add_keyword(section, keyword)
       CALL keyword_release(keyword)
@@ -299,9 +302,11 @@ CONTAINS
       CALL keyword_release(keyword)
 
       CALL keyword_create(keyword, __LOCATION__, name="CUTOFF_RADIUS_RL_W", &
-                          description="Real-space cutoff radius (in Angstrom) for W(r,r') in the "// &
-                          "RI-RS GW self-energy Sigma(r,r') = G(r,r') W(r,r'). The Green's function "// &
-                          "G(r,r') decays to zero when r and r' are far apart, so W(r,r') is only "// &
+                          description="Real-space cutoff radius (in Angstrom) of the point-wise "// &
+                          "products in the RI-RS GW polarizability chi(r,r') = G(r,r') G(r',r) and "// &
+                          "self-energy Sigma(r,r') = G(r,r') W(r,r'): only pairs of grid blocks whose "// &
+                          "centres are closer than this radius enter. The Green's function G(r,r') "// &
+                          "decays to zero when r and r' are far apart, so the products are only "// &
                           "needed for |r-r'| below this radius, which saves computation time. "// &
                           "This helps only for very large systems and requires knowing the distance "// &
                           "beyond which G(r,r') is zero. Expert keyword: keep the default -1 "// &
@@ -327,6 +332,7 @@ CONTAINS
       TYPE(section_type), POINTER                        :: section
 
       TYPE(keyword_type), POINTER                        :: keyword
+
       NULLIFY (keyword)
       CPASSERT(.NOT. ASSOCIATED(section))
       CALL section_create( &
@@ -336,9 +342,10 @@ CONTAINS
          "is smaller than CUTOFF_ATOMIC_CLUSTER. The grid points are optimized such that the "// &
          "corresponding RI-RS three-centre integrals reproduce the analytic integrals: "// &
          "For a cluster $C_I$, the normalized squared RI-RS error is "// &
-         "$E_I = \frac{1}{N_I} \sum_{P\mu\nu \in C_I} \left|(\mu\nu|P) - "// &
+         "$E_I = \frac{1}{N_I} \sum_{P \in I} \sum_{\mu\nu \in C_I} \left|(\mu\nu|P) - "// &
          "\sum_{\mathbf{r}_{A\ell} \in C_I} \phi_\mu(\mathbf{r}_{A\ell}) "// &
-         "\phi_\nu(\mathbf{r}_{A\ell}) Z_{A\ell P}\right|^2$. The total objective is "// &
+         "\phi_\nu(\mathbf{r}_{A\ell}) Z_{A\ell P}\right|^2$, where $P$ runs over the RI functions "// &
+         "of the centre atom $I$ only. The total objective is "// &
          "the average over all local clusters, $E_\mathrm{loc} = \frac{1}{N_\mathrm{at}} "// &
          "\sum_{I=1}^{N_\mathrm{at}} E_I$. Starting points are generated on radial-Lebedev grids "// &
          "and selected by diagonal Cholesky decomposition in independent atomic clusters. "// &
@@ -368,7 +375,12 @@ CONTAINS
          keyword, __LOCATION__, name="CUTOFF_ATOMIC_CLUSTER", &
          description="Radius of the atom-centred cluster used to optimize the grid points. "// &
          "All atoms within this distance of the centre atom are included. "// &
-         "A negative value selects 1.4 times the distance to the nearest neighbouring atom.", &
+         "A negative value selects the automatic cluster: the centre atom and its whole first shell "// &
+         "of nearest neighbours; further whole shells of equidistant atoms within 1.4 times the "// &
+         "nearest-neighbour distance are added in order of distance as long as the cluster has at "// &
+         "most 8 atoms, centre atom included. For a centre atom other than hydrogen, the "// &
+         "nearest-neighbour distance is measured to the nearest atom other than hydrogen, so that "// &
+         "an atom bonded to hydrogen keeps its heavy neighbours in the cluster.", &
          usage="CUTOFF_ATOMIC_CLUSTER -1", type_of_var=real_t, &
          default_r_val=cp_unit_to_cp2k(value=-1.0_dp, unit_str="angstrom"), &
          unit_str="angstrom")
@@ -378,8 +390,10 @@ CONTAINS
       CALL keyword_create( &
          keyword, __LOCATION__, name="MAX_ITER", &
          description="Maximum number of objective-and-gradient evaluations in the single "// &
-         "cooperative Cartesian grid optimization.", &
-         usage="MAX_ITER 20", default_i_val=20)
+         "cooperative Cartesian grid optimization. The optimization runs until this number; "// &
+         "20 evaluations leave G0W0 gaps of hydrogen-terminated Si nanocrystals up to 0.3 eV off; "// &
+         "with 200 they agree with a dense reference grid to a few meV.", &
+         usage="MAX_ITER 200", default_i_val=200)
       CALL section_add_keyword(section, keyword)
       CALL keyword_release(keyword)
 

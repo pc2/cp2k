@@ -1,17 +1,16 @@
 &GLOBAL
-  PROJECT_NAME H2_LINRTBSE_ABBA_RIRS_OPEN_SHELL_KS
+  PROJECT_NAME H2_HF_LINRTBSE_ABBA_TDHF
   RUN_TYPE RT_PROPAGATION
 &END GLOBAL
 
-! Forced-LSD singlet H2, ABBA linRTBSE on KS energies with KERNEL_RI RS (SEX term: screened W).
-! Pins the joint Liouvillian peaks, alpha(0) of spin A and TOT, and the x dipole response. That
-! response is spin B's (last minus t = 0 trace line), equal to spin A's in this singlet.
+! ABBA linRTBSE with KERNEL TDHF on a Hartree-Fock reference: HF energies, Hartree and bare
+! exchange. LR-BSE with this kernel gives 16.5226, 28.4729, 39.8248 eV; pins its peaks and alpha(0).
 &MOTION
   &MD
     ENSEMBLE NVE
-    STEPS 60
+    STEPS 20
     TEMPERATURE [K] 0.0
-    TIMESTEP [fs] 2.5e-3
+    TIMESTEP [fs] 1e-3
   &END MD
 &END MOTION
 
@@ -19,8 +18,6 @@
   METHOD QS
   &DFT
     BASIS_SET_FILE_NAME BASIS_MINIMAL
-    LSD .TRUE.
-    MULTIPLICITY 1
     POTENTIAL_FILE_NAME ALL_POTENTIALS
     &MGRID
       CUTOFF 150
@@ -43,35 +40,32 @@
         DAMPING 5.0
       &END FT
       &PRINT
-        &MOMENTS ON
-        &END MOMENTS
         &RESTART OFF
         &END RESTART
       &END PRINT
       &RTBSE
         DIAGNOSE_LIOUVILLIAN_EIG T
-        KERNEL_RI RS
         LRRTBSE T
-        RTBSE_HAMILTONIAN KS
         TDA F
+        &KERNEL TDHF
+        &END KERNEL
       &END RTBSE
     &END REAL_TIME_PROPAGATION
     &SCF
-      ADDED_MOS -1 -1
-      EPS_SCF 1.0E-6
+      ADDED_MOS -1
+      ! the tolerances assume this tight SCF
+      EPS_SCF 1.0E-10
       MAX_SCF 200
       SCF_GUESS ATOMIC
       &DIAGONALIZATION ON
         ALGORITHM STANDARD
       &END DIAGONALIZATION
-      &MIXING
-        ALPHA 0.4
-        METHOD BROYDEN_MIXING
-        NBROYDEN 4
-      &END MIXING
     &END SCF
     &XC
-      &XC_FUNCTIONAL PBE0
+      &HF
+        FRACTION 1.0
+      &END HF
+      &XC_FUNCTIONAL NONE
       &END XC_FUNCTIONAL
     &END XC
   &END DFT

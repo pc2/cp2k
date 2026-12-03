@@ -30,7 +30,8 @@ MODULE qs_gapw_densities
    USE qs_rho0_types,                   ONLY: rho0_atom_type,&
                                               rho0_mpole_type
    USE qs_rho_atom_methods,             ONLY: calculate_rho_atom
-   USE qs_rho_atom_types,               ONLY: rho_atom_type
+   USE qs_rho_atom_types,               ONLY: rho_atom_type,&
+                                              zero_rho_atom_integrals
    USE realspace_grid_types,            ONLY: realspace_grid_desc_p_type,&
                                               realspace_grid_type
 #include "./base/base_uses.f90"
@@ -39,7 +40,7 @@ MODULE qs_gapw_densities
 
    PRIVATE
 
-   CHARACTER(len=*), PARAMETER, PRIVATE :: moduleN = 'qs_gapw_densities'
+   CHARACTER(LEN=*), PARAMETER, PRIVATE :: moduleN = 'qs_gapw_densities'
 
    PUBLIC :: prepare_gapw_den
 
@@ -62,7 +63,7 @@ CONTAINS
          POINTER                                         :: kind_set_external
       TYPE(pw_env_type), OPTIONAL                        :: pw_env_sub
 
-      CHARACTER(len=*), PARAMETER                        :: routineN = 'prepare_gapw_den'
+      CHARACTER(LEN=*), PARAMETER                        :: routineN = 'prepare_gapw_den'
 
       INTEGER                                            :: handle, ikind, ispin, natom, nspins, &
                                                             output_unit
@@ -126,6 +127,9 @@ CONTAINS
             rho0_atom_set => local_rho_set%rho0_atom_set
          END IF
       END IF
+
+      ! the Kohn-Sham build for this density adds the one-centre integrals of rho_atom_set; start them from zero
+      CALL zero_rho_atom_integrals(rho_atom_set)
 
       extern = .FALSE.
       IF (PRESENT(kind_set_external)) THEN

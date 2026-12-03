@@ -30,8 +30,7 @@ MODULE qs_scf_methods
    USE cp_fm_cholesky,                  ONLY: cp_fm_cholesky_reduce,&
                                               cp_fm_cholesky_restore
    USE cp_fm_diag,                      ONLY: choose_eigv_solver,&
-                                              cp_fm_block_jacobi,&
-                                              cp_fm_geeig
+                                              cp_fm_block_jacobi
    USE cp_fm_struct,                    ONLY: cp_fm_struct_create,&
                                               cp_fm_struct_equivalent,&
                                               cp_fm_struct_release,&
@@ -57,13 +56,12 @@ MODULE qs_scf_methods
 
    PRIVATE
 
-   CHARACTER(len=*), PARAMETER, PRIVATE :: moduleN = 'qs_scf_methods'
+   CHARACTER(LEN=*), PARAMETER, PRIVATE :: moduleN = 'qs_scf_methods'
    REAL(KIND=dp), PARAMETER    :: ratio = 0.25_dp
 
    PUBLIC :: combine_ks_matrices, &
              cp_sm_mix, &
              eigensolver, &
-             eigensolver_generalized, &
              eigensolver_dbcsr, &
              eigensolver_symm, &
              eigensolver_simple, &
@@ -99,9 +97,9 @@ CONTAINS
       TYPE(mp_para_env_type), POINTER                    :: para_env
       REAL(KIND=dp), INTENT(INOUT)                       :: iter_delta
       INTEGER, INTENT(IN)                                :: iter_count
-      LOGICAL, INTENT(in), OPTIONAL                      :: diis, invert
+      LOGICAL, INTENT(IN), OPTIONAL                      :: diis, invert
 
-      CHARACTER(len=*), PARAMETER :: routineN = 'scf_env_density_mixing'
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'scf_env_density_mixing'
 
       INTEGER                                            :: handle, ic, ispin
       LOGICAL                                            :: my_diis, my_invert
@@ -167,13 +165,13 @@ CONTAINS
       TYPE(cp_fm_type), INTENT(IN)                       :: matrix_ks_fm
       TYPE(mo_set_type), INTENT(IN)                      :: mo_set
       TYPE(cp_fm_type), INTENT(IN)                       :: ortho, work
-      INTEGER, INTENT(inout)                             :: cholesky_method
-      LOGICAL, INTENT(in)                                :: do_level_shift
-      REAL(KIND=dp), INTENT(in)                          :: level_shift
+      INTEGER, INTENT(INOUT)                             :: cholesky_method
+      LOGICAL, INTENT(IN)                                :: do_level_shift
+      REAL(KIND=dp), INTENT(IN)                          :: level_shift
       TYPE(cp_fm_type), INTENT(IN), OPTIONAL             :: matrix_u_fm
-      LOGICAL, INTENT(in)                                :: use_jacobi
+      LOGICAL, INTENT(IN)                                :: use_jacobi
 
-      CHARACTER(len=*), PARAMETER                        :: routineN = 'eigensolver'
+      CHARACTER(LEN=*), PARAMETER                        :: routineN = 'eigensolver'
 
       INTEGER                                            :: handle, homo, nao, nmo
       REAL(KIND=dp), DIMENSION(:), POINTER               :: mo_eigenvalues
@@ -261,48 +259,7 @@ CONTAINS
    END SUBROUTINE eigensolver
 
 ! **************************************************************************************************
-!> \brief Solve the generalized eigenvalue problem
-!> \param matrix_ks_fm Kohn-Sham matrix in FM format
-!> \param matrix_s     Overlap matrix (DBCSR)
-!> \param mo_set       Molecular orbital set
-!> \param work         Work matrix (used as eigenvector buffer)
-! **************************************************************************************************
-   SUBROUTINE eigensolver_generalized(matrix_ks_fm, matrix_s, mo_set, work)
-      TYPE(cp_fm_type), INTENT(INOUT)                    :: matrix_ks_fm
-      TYPE(dbcsr_type), INTENT(IN)                       :: matrix_s
-      TYPE(mo_set_type), INTENT(IN)                      :: mo_set
-      TYPE(cp_fm_type), INTENT(INOUT)                    :: work
 
-      CHARACTER(len=*), PARAMETER :: routineN = 'eigensolver_generalized'
-
-      INTEGER                                            :: handle, nmo
-      REAL(KIND=dp), DIMENSION(:), POINTER               :: mo_eigenvalues
-      TYPE(cp_fm_struct_type), POINTER                   :: fm_struct
-      TYPE(cp_fm_type)                                   :: s_fm
-      TYPE(cp_fm_type), POINTER                          :: mo_coeff
-
-      CALL timeset(routineN, handle)
-
-      NULLIFY (mo_coeff)
-      NULLIFY (mo_eigenvalues)
-
-      CALL get_mo_set(mo_set=mo_set, nmo=nmo, eigenvalues=mo_eigenvalues, mo_coeff=mo_coeff)
-      CALL cp_fm_get_info(matrix_ks_fm, matrix_struct=fm_struct)
-
-      ! Convert S matrix from DBCSR to FM (required for cuSOLVERMp)
-      CALL cp_fm_create(s_fm, fm_struct)
-      CALL copy_dbcsr_to_fm(matrix_s, s_fm)
-
-      ! Solve generalized eigenvalue problem - eigenvectors output to work buffer
-      CALL cp_fm_geeig(matrix_ks_fm, s_fm, mo_coeff, mo_eigenvalues, work)
-
-      CALL cp_fm_release(s_fm)
-
-      CALL timestop(handle)
-
-   END SUBROUTINE eigensolver_generalized
-
-! **************************************************************************************************
 !> \brief ...
 !> \param matrix_ks ...
 !> \param matrix_ks_fm ...
@@ -318,7 +275,7 @@ CONTAINS
       TYPE(dbcsr_type), INTENT(IN)                       :: ortho_dbcsr
       TYPE(dbcsr_type), INTENT(INOUT)                    :: ksbuf1, ksbuf2
 
-      CHARACTER(len=*), PARAMETER                        :: routineN = 'eigensolver_dbcsr'
+      CHARACTER(LEN=*), PARAMETER                        :: routineN = 'eigensolver_dbcsr'
 
       INTEGER                                            :: handle, nao, nmo
       REAL(KIND=dp), DIMENSION(:), POINTER               :: mo_eigenvalues
@@ -389,7 +346,7 @@ CONTAINS
       TYPE(cp_fm_type), INTENT(INOUT), OPTIONAL          :: ortho_red, work_red, matrix_ks_fm_red, &
                                                             matrix_u_fm_red
 
-      CHARACTER(len=*), PARAMETER                        :: routineN = 'eigensolver_symm'
+      CHARACTER(LEN=*), PARAMETER                        :: routineN = 'eigensolver_symm'
 
       INTEGER                                            :: handle, homo, nao, nao_red, nelectron, &
                                                             nmo
@@ -486,7 +443,7 @@ CONTAINS
       LOGICAL, INTENT(IN)                                :: use_jacobi
       REAL(KIND=dp), INTENT(IN)                          :: jacobi_threshold
 
-      CHARACTER(len=*), PARAMETER :: routineN = 'eigensolver_simple'
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'eigensolver_simple'
 
       INTEGER                                            :: handle, homo, nao, nelectron, nmo
       REAL(KIND=dp), DIMENSION(:), POINTER               :: mo_eigenvalues
@@ -558,7 +515,7 @@ CONTAINS
       TYPE(mp_para_env_type), POINTER                    :: para_env
       TYPE(dbcsr_type), OPTIONAL, POINTER                :: m3
 
-      CHARACTER(len=*), PARAMETER                        :: routineN = 'cp_sm_mix'
+      CHARACTER(LEN=*), PARAMETER                        :: routineN = 'cp_sm_mix'
 
       INTEGER                                            :: handle, i, iblock_col, iblock_row, j
       LOGICAL                                            :: found
@@ -824,9 +781,9 @@ CONTAINS
 ! **************************************************************************************************
    PURE SUBROUTINE correct_mo_eigenvalues(mo_eigenvalues, homo, nmo, level_shift)
 
-      REAL(kind=dp), DIMENSION(:), INTENT(inout)         :: mo_eigenvalues
-      INTEGER, INTENT(in)                                :: homo, nmo
-      REAL(kind=dp), INTENT(in)                          :: level_shift
+      REAL(KIND=dp), DIMENSION(:), INTENT(INOUT)         :: mo_eigenvalues
+      INTEGER, INTENT(IN)                                :: homo, nmo
+      REAL(KIND=dp), INTENT(IN)                          :: level_shift
 
       INTEGER                                            :: imo
 
@@ -853,15 +810,15 @@ CONTAINS
                               level_shift, is_triangular, matrix_u_fm)
 
       TYPE(cp_fm_type), INTENT(IN)                       :: matrix_ks_fm, mo_coeff
-      INTEGER, INTENT(in)                                :: homo
-      REAL(kind=dp), INTENT(in)                          :: level_shift
-      LOGICAL, INTENT(in)                                :: is_triangular
+      INTEGER, INTENT(IN)                                :: homo
+      REAL(KIND=dp), INTENT(IN)                          :: level_shift
+      LOGICAL, INTENT(IN)                                :: is_triangular
       TYPE(cp_fm_type), INTENT(IN), OPTIONAL             :: matrix_u_fm
 
-      CHARACTER(len=*), PARAMETER                        :: routineN = 'shift_unocc_mos'
+      CHARACTER(LEN=*), PARAMETER                        :: routineN = 'shift_unocc_mos'
 
       INTEGER                                            :: handle, nao, nao_red, nmo
-      REAL(kind=dp), ALLOCATABLE, DIMENSION(:)           :: weights
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: weights
       TYPE(cp_fm_struct_type), POINTER                   :: ao_mo_fmstruct
       TYPE(cp_fm_type)                                   :: u_mo, u_mo_scaled
 

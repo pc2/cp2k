@@ -12,22 +12,23 @@
 ! **************************************************************************************************
 
 MODULE gw_ri_rs_non_periodic
-   USE cp_dbcsr_api,                    ONLY: dbcsr_get_info
+   USE cp_dbcsr_api,                    ONLY: dbcsr_get_info,&
+                                              dbcsr_get_occupation
    USE cp_fm_diag,                      ONLY: cp_fm_geeig
    USE cp_fm_types,                     ONLY: cp_fm_create,&
                                               cp_fm_get_diag,&
                                               cp_fm_release,&
                                               cp_fm_to_fm,&
                                               cp_fm_type
-   USE gw_compute_V_and_W,              ONLY: compute_W
-   USE gw_nevanlinna,                   ONLY: gw_qp_summary_type
    USE gw_ri_rs_chi_sigma_kernels,      ONLY: compute_Sigma_c,&
                                               compute_Sigma_x,&
                                               get_mat_chi_Gamma_tau
    USE gw_tensor_large_cell_Gamma,      ONLY: delete_unnecessary_files
    USE gw_utils,                        ONLY: analyt_conti_and_print,&
                                               de_init_bs_env
+   USE gw_utils_compute_V_and_W,        ONLY: compute_W
    USE gw_utils_fm,                     ONLY: fm_contract_ABA
+   USE gw_utils_nevanlinna,             ONLY: gw_qp_summary_type
    USE input_constants,                 ONLY: G0W0,&
                                               evGW0
    USE kinds,                           ONLY: dp,&
@@ -53,9 +54,12 @@ MODULE gw_ri_rs_non_periodic
 
    PRIVATE
 
-   CHARACTER(len=*), PARAMETER, PRIVATE :: moduleN = 'gw_ri_rs_non_periodic'
+   CHARACTER(LEN=*), PARAMETER, PRIVATE :: moduleN = 'gw_ri_rs_non_periodic'
 
-   PUBLIC :: gw_calc_ri_rs_non_periodic
+   PUBLIC :: gw_calc_ri_rs_non_periodic, &
+             init_evGW0, update_eigenvalues_G, &
+             reset_and_clean_bs_env, print_evGW0_band_edges, &
+             print_ri_rs_memory_estimate
 
 CONTAINS
 
@@ -78,7 +82,6 @@ CONTAINS
 
       ! Build the common grid, phi and Z representation with the system's boundary conditions.
       CALL ensure_ri_rs_representation(qs_env, bs_env)
-      IF (bs_env%unit_nr > 0) WRITE (bs_env%unit_nr, '(A)') ' '
       CALL print_ri_rs_memory_estimate(bs_env)
 
       CALL mp_print_mem_per_rank(bs_env%para_env, bs_env%unit_nr, &
@@ -403,23 +406,29 @@ CONTAINS
 ! **************************************************************************************************
 !> \brief Estimates and prints per-process memory requirements for the RI-RS GW calculation.
 !> \param bs_env ...
+!> \param panels_GB (optional) the largest panel step of the χ and Σ steps per process (GB); a
+!>        caller that asks for it (Γ-only RI-RS GW) prints and checks its own estimate of the
+!>        χ, W and Σ steps, so the estimate of these steps is not printed here
 ! **************************************************************************************************
-   SUBROUTINE print_ri_rs_memory_estimate(bs_env)
+   SUBROUTINE print_ri_rs_memory_estimate(bs_env, panels_GB)
 
       TYPE(post_scf_bandstructure_type), POINTER         :: bs_env
+      REAL(KIND=dp), INTENT(OUT), OPTIONAL               :: panels_GB
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'print_ri_rs_memory_estimate'
 
       CHARACTER(LEN=max_line_length)                     :: msg
       INTEGER                                            :: handle, ipan, n_grid_total, n_procs, &
-                                                            n_RI, pan_rows, pan_width
+                                                            n_RI, n_t, pan_rows, pan_width
       INTEGER(KIND=int_8)                                :: nze_tmpl
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: pan_first, pan_last
       INTEGER, DIMENSION(:), POINTER                     :: r_blk_sizes
       LOGICAL                                            :: use_cutoff
       LOGICAL, ALLOCATABLE, DIMENSION(:)                 :: grid_used
-      REAL(KIND=dp)                                      :: mem_avail_GB, mem_pan_GB, mem_panels_GB, &
-                                                            mem_Z_lP_GB
+      REAL(KIND=dp)                                      :: mem_AO_GB, mem_avail_GB, &
+                                                            mem_chi_Sigma_GB, mem_pan_GB, &
+                                                            mem_panels_GB, mem_RI_GB, mem_W_GB, &
+                                                            mem_Z_lP_GB, nnz_row
 
       CALL timeset(routineN, handle)
 
@@ -434,36 +443,51 @@ CONTAINS
       mem_Z_lP_GB = REAL(n_grid_total, dp)*REAL(n_RI, dp)*8.0_dp/ &
                     REAL(n_procs, dp)*1.0E-9_dp
 
-      ! Peak panel memory during Σ^c: two G panels (A_occ, A_vir) + one W panel plus the
-      ! grid × RI / grid × AO intermediates. With the CUTOFF_RADIUS_RL_W restriction the panel
-      ! matrices only allocate the geo-template blocks, so use the same nze-aware model as the
-      ! panel planner (panel_mem_estimate_GB); without the cutoff, dense panel_rows × n_grid.
-      ! Plus the n_RI × n_RI W_aux matrix. Distributed over n_procs ranks.
+      ! Peak panel memory during Σ^c: two G panels (A_occ, A_vir) + one W panel, the work buffers
+      ! of dbcsr_multiply and the grid × RI / grid × AO intermediates. With the CUTOFF_RADIUS_RL_W
+      ! restriction the panel matrices only allocate the geo-template blocks, so use the same
+      ! nze-aware model as the panel planner (panel_mem_estimate_GB); without the cutoff, dense
+      ! panel_rows × n_grid. Distributed over n_procs ranks.
       use_cutoff = bs_env%ri_rs%cutoff_radius_v_w > 0.0_dp .AND. &
                    ALLOCATED(bs_env%ri_rs%chunk_centroids)
       CALL resolve_grid_panels(bs_env%ri_rs, bs_env%para_env, bs_env%dbcsr_msg_elem_limit, &
-                               pan_first, pan_last, bs_env%ri_rs%cutoff_radius_v_w)
+                               pan_first, pan_last, bs_env%ri_rs%cutoff_radius_v_w, unit_nr=bs_env%unit_nr)
+      nnz_row = dbcsr_get_occupation(bs_env%ri_rs%mat_phi_mu_l)*REAL(bs_env%n_ao, dp) + &
+                dbcsr_get_occupation(bs_env%ri_rs%mat_Z_lP)*REAL(n_RI, dp)
       mem_panels_GB = 0.0_dp
       DO ipan = 1, SIZE(pan_first)
          pan_rows = SUM(r_blk_sizes(pan_first(ipan):pan_last(ipan)))
          IF (use_cutoff) THEN
             CALL mask_grid_blocks_near_panel(bs_env%ri_rs%chunk_centroids, pan_first(ipan), &
                                              pan_last(ipan), bs_env%ri_rs%cutoff_radius_v_w, &
-                                             grid_used)
+                                             grid_used, cell=bs_env%ri_rs%cell)
             pan_width = SUM(r_blk_sizes, MASK=grid_used)
             CALL panel_template_elems(r_blk_sizes, bs_env%ri_rs%chunk_centroids, &
                                       grid_used, pan_first(ipan), pan_last(ipan), &
-                                      bs_env%ri_rs%cutoff_radius_v_w, nze_tmpl)
+                                      bs_env%ri_rs%cutoff_radius_v_w, nze_tmpl, cell=bs_env%ri_rs%cell)
          ELSE
             pan_width = n_grid_total
             nze_tmpl = INT(pan_rows, int_8)*INT(pan_width, int_8)
          END IF
          CALL panel_mem_estimate_GB(nze_tmpl, pan_rows, pan_width, n_grid_total, &
-                                    n_RI, bs_env%n_ao, n_procs, mem_pan_GB)
+                                    n_RI, bs_env%n_ao, n_procs, mem_pan_GB, nnz_row)
          mem_panels_GB = MAX(mem_panels_GB, mem_pan_GB)
       END DO
-      mem_panels_GB = mem_panels_GB + &
-                      REAL(n_RI, dp)*REAL(n_RI, dp)*8.0_dp/REAL(n_procs, dp)*1.0E-9_dp
+      IF (PRESENT(panels_GB)) panels_GB = mem_panels_GB
+
+      ! Memory per rank of the χ, W and Σ steps on top of the memory in use now (Z_lP, ϕ, MOs);
+      ! N = number of time points, all matrices are distributed over all ranks:
+      !   χ, Σ^x, Σ^c: largest panel step + (N+1) RI x RI matrices (χ_PQ(iτ) of all time points
+      !                in the χ step, W_PQ(iτ) of all time points and W_aux in the Σ steps)
+      !                + 2 N n_spin AO x AO matrices Σ^c(±iτ)
+      !   W:           χ_PQ(iτ) and W_PQ(iτ) of all time points + 7 RI x RI matrices
+      !                (χ(iω) as DBCSR and full matrix, W(iω), ε(iω), work, M^-1 V M^-1, M^-1 B^T)
+      n_t = bs_env%num_time_freq_points
+      mem_RI_GB = REAL(n_RI, dp)*REAL(n_RI, dp)*8.0_dp/REAL(n_procs, dp)*1.0E-9_dp
+      mem_AO_GB = REAL(bs_env%n_ao, dp)*REAL(bs_env%n_ao, dp)*8.0_dp/REAL(n_procs, dp)*1.0E-9_dp
+      mem_chi_Sigma_GB = mem_panels_GB + REAL(n_t + 1, dp)*mem_RI_GB + &
+                         REAL(2*n_t*bs_env%n_spin, dp)*mem_AO_GB
+      mem_W_GB = REAL(2*n_t + 7, dp)*mem_RI_GB
 
       ! Available memory per process = node MemLikelyFree / ranks-per-node, min across ranks
       ! (0 on non-Linux => warnings suppressed below).
@@ -472,15 +496,20 @@ CONTAINS
       IF (bs_env%unit_nr > 0) THEN
          WRITE (bs_env%unit_nr, '(A)') ' '
          WRITE (bs_env%unit_nr, '(T2,A)') 'RI-RS memory estimate per MPI process:'
-         WRITE (bs_env%unit_nr, '(T4,A,F37.2,A)') &
+         WRITE (bs_env%unit_nr, '(T4,A,T69,F9.2,A)') &
             'Available memory per process (system)', mem_avail_GB, ' GB'
-         WRITE (bs_env%unit_nr, '(T4,A,F18.2,A)') &
+         WRITE (bs_env%unit_nr, '(T4,A,T69,F9.2,A)') &
             'Required for Z_lP (dense upper bound; actual is sparser)', mem_Z_lP_GB, ' GB'
-         WRITE (bs_env%unit_nr, '(T4,A,F25.2,A)') &
-            'Required for χ, W, Σ panels (peak per panel step)', mem_panels_GB, ' GB'
+         IF (.NOT. PRESENT(panels_GB)) THEN
+            WRITE (bs_env%unit_nr, '(T4,A,F44.2,A)') &
+               'Required for the χ and Σ steps', mem_chi_Sigma_GB, ' GB'
+            WRITE (bs_env%unit_nr, '(T4,A,F51.2,A)') &
+               'Required for the W step', mem_W_GB, ' GB'
+         END IF
          IF (bs_env%ri_rs%Z_lP_exists .AND. .NOT. bs_env%auto_ri%enabled) THEN
             WRITE (bs_env%unit_nr, '(T4,A)') 'Z_lP fitting skipped (matrix read from restart)'
          END IF
+         WRITE (bs_env%unit_nr, '(A)') ' '
 
       END IF
 
@@ -492,12 +521,13 @@ CONTAINS
          CPWARN(TRIM(msg))
       END IF
 
-      IF (mem_avail_GB > 0.0_dp .AND. mem_panels_GB > mem_avail_GB) THEN
+      IF (.NOT. PRESENT(panels_GB) .AND. mem_avail_GB > 0.0_dp .AND. &
+          MAX(mem_chi_Sigma_GB, mem_W_GB) > mem_avail_GB) THEN
          WRITE (msg, '(A,F0.2,A,F0.2,A)') &
-            "The estimated peak memory of the chi/W/Sigma panels, ", mem_panels_GB, &
-            " GB per process, exceeds the available ", mem_avail_GB, " GB. Panel memory "// &
-            "scales roughly as 3*panel_size*n_grid/n_procs, so add nodes, use fewer MPI ranks "// &
-            "per node."
+            "The estimated peak memory of the chi, W and Sigma steps, ", &
+            MAX(mem_chi_Sigma_GB, mem_W_GB), " GB per process, exceeds the available ", &
+            mem_avail_GB, " GB. All matrices of these steps are distributed over all MPI "// &
+            "ranks, so only more nodes reduce the memory per node."
          CPWARN(TRIM(msg))
       END IF
 

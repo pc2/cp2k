@@ -21,7 +21,7 @@ MODULE hfx_helpers
              hfx_libheric_idx_to_quartet_class, &
              hfx_libheric_quartet_class_to_idx
 
-   CHARACTER(len=*), PARAMETER, PRIVATE :: moduleN = 'hfx_helpers'
+   CHARACTER(LEN=*), PARAMETER, PRIVATE :: moduleN = 'hfx_helpers'
 
 !***
 
