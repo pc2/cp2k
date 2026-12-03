@@ -59,8 +59,7 @@ MODULE hfx_admm_utils
    USE distribution_2d_types,           ONLY: distribution_2d_type
    USE external_potential_types,        ONLY: copy_potential
    USE hfx_derivatives,                 ONLY: derivatives_four_center
-   USE hfx_energy_potential,            ONLY: hfx_libheric_integrate_four_center,&
-                                              integrate_four_center
+   USE hfx_energy_potential,            ONLY: integrate_four_center
    USE hfx_pw_methods,                  ONLY: pw_hfx
    USE hfx_ri,                          ONLY: hfx_ri_update_forces,&
                                               hfx_ri_update_ks
@@ -1287,9 +1286,9 @@ CONTAINS
          ELSE
 
             DO ispin = 1, mspin
-               CALL integrate_four_center(qs_env, x_data, matrix_ks_orb, eh1, rho_ao_orb, &
-                                          hfx_sections, para_env, s_mstruct_changed, irep, &
-                                          distribute_fock_matrix, ispin=ispin)
+               CALL integrate_four_center(qs_env, x_data, matrix_ks_orb, eh1, rho_ao_orb, hfx_sections, &
+                                          para_env, s_mstruct_changed, irep, distribute_fock_matrix, &
+                                          ispin=ispin)
                ehfx = ehfx + eh1
             END DO
          END IF

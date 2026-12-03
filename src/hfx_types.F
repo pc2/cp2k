@@ -110,7 +110,7 @@ MODULE hfx_types
              hfx_memory_type, hfx_load_balance_type, hfx_general_type, &
              hfx_container_type, hfx_cache_type, hfx_real_cache_type, &
              hfx_basis_type, parse_memory_section, &
-             hfx_libheric_basis_type, hfx_libheric_cell_type, &
+             hfx_libheric_basis_type, &
              hfx_init_container, &
              hfx_basis_info_type, hfx_screen_coeff_type, &
              hfx_reset_memory_usage_counter, pair_list_type, pair_list_element_type, &
@@ -119,7 +119,6 @@ MODULE hfx_types
              alloc_containers, dealloc_containers, hfx_task_list_type, &
              hfx_create_neighbor_cells, hfx_create_basis_types, hfx_release_basis_types, &
              hfx_libheric_create_basis_types, hfx_libheric_free_basis_types, &
-             hfx_libheric_sorted_cells_from_hfx_cells, &
              hfx_ri_type, hfx_compression_type, block_ind_type, hfx_ri_init, hfx_ri_release, &
              compare_hfx_sections
 
@@ -301,13 +300,6 @@ MODULE hfx_types
       REAL(dp), DIMENSION(:, :), ALLOCATABLE    :: pgf_radius
       REAL(dp)                                  :: kind_radius = 0.0_dp
    END TYPE hfx_libheric_basis_type
-
-! **************************************************************************************************
-   TYPE hfx_libheric_cell_type
-      INTEGER                                  :: cell(3) = 0
-      REAL(dp)                                 :: cell_r(3) = 0.0_dp
-      REAL(dp)                                 :: dist2 = 0.0_dp
-   END TYPE hfx_libheric_cell_type
 
 ! **************************************************************************************************
    TYPE hfx_basis_info_type
@@ -2597,6 +2589,9 @@ CONTAINS
       DO i = 1, SIZE(x_data%neighbor_cells)
          r = 0.0_dp
          x_data%neighbor_cells(i)%cell_r(:) = 0.0_dp
+         x_data%neighbor_cells(i)%cell_i(:) = [NINT(x_data%neighbor_cells(i)%cell(1)), &
+                                               NINT(x_data%neighbor_cells(i)%cell(2)), &
+                                               NINT(x_data%neighbor_cells(i)%cell(3))]
          s = x_data%neighbor_cells(i)%cell(:)
          CALL scaled_to_real(x_data%neighbor_cells(i)%cell_r, s, cell)
       END DO
@@ -2610,49 +2605,6 @@ CONTAINS
       x_data%periodic_parameter%R_max_stress = R_max_stress
 
    END SUBROUTINE hfx_create_neighbor_cells
-
-! **************************************************************************************************
-!> \brief - creates hfx_libheric_cells from the hfx_cells and sorts them by distance of cell
-!>          center to the origin
-!> \param sorted_cells - hfx_libheric_cells sorted by distance to origin
-!> \param hfx_cells ...
-!> \param cell - needed for hmat
-!> \par History
-!>      09.2026 created [Johannes Menzel]
-!> \author Johannes Menzel
-! **************************************************************************************************
-   SUBROUTINE hfx_libheric_sorted_cells_from_hfx_cells(sorted_cells, hfx_cells, cell)
-      TYPE(hfx_libheric_cell_type), ALLOCATABLE, &
-         DIMENSION(:), INTENT(OUT)                       :: sorted_cells
-      TYPE(hfx_cell_type), DIMENSION(:), INTENT(IN)      :: hfx_cells
-      TYPE(cell_type), INTENT(IN)                        :: cell
-
-      INTEGER                                            :: off_idx
-      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: sort_idx
-      REAL(dp)                                           :: dist(3), dist_e1(3), dist_e2(3), &
-                                                            dist_e3(3)
-      REAL(dp), ALLOCATABLE, DIMENSION(:)                :: min_cell_dist2
-
-      ALLOCATE (sorted_cells(SIZE(hfx_cells)))
-      ALLOCATE (min_cell_dist2(SIZE(hfx_cells)))
-      min_cell_dist2(1) = 0.0_dp
-      ALLOCATE (sort_idx(SIZE(hfx_cells)))
-      DO off_idx = 2, SIZE(hfx_cells)
-         dist_e1 = MAX(ABS(hfx_cells(off_idx)%cell(1)) - 0.5_dp, 0.0_dp)*cell%hmat(:, 1)
-         dist_e2 = MAX(ABS(hfx_cells(off_idx)%cell(2)) - 0.5_dp, 0.0_dp)*cell%hmat(:, 2)
-         dist_e3 = MAX(ABS(hfx_cells(off_idx)%cell(3)) - 0.5_dp, 0.0_dp)*cell%hmat(:, 3)
-         dist = dist_e1 + dist_e2 + dist_e3
-         min_cell_dist2(off_idx) = dist(1)*dist(1) + dist(2)*dist(2) + dist(3)*dist(3)
-      END DO
-      CALL sort(min_cell_dist2, SIZE(min_cell_dist2), sort_idx)
-      DO off_idx = 1, SIZE(hfx_cells)
-         sorted_cells(off_idx)%cell_r = hfx_cells(sort_idx(off_idx))%cell_r
-         sorted_cells(off_idx)%cell = [NINT(hfx_cells(sort_idx(off_idx))%cell(1)), &
-                                       NINT(hfx_cells(sort_idx(off_idx))%cell(2)), &
-                                       NINT(hfx_cells(sort_idx(off_idx))%cell(3))]
-         sorted_cells(off_idx)%dist2 = min_cell_dist2(off_idx)
-      END DO
-   END SUBROUTINE hfx_libheric_sorted_cells_from_hfx_cells
 
    ! performs a fuzzy check of being in a quadrilateral
 ! **************************************************************************************************

@@ -93,9 +93,8 @@ MODULE hfx_energy_potential
    USE hfx_types, ONLY: &
       alloc_containers, dealloc_containers, hfx_basis_info_type, hfx_basis_type, hfx_block_range_type, &
       hfx_cache_type, hfx_cell_type, hfx_container_type, hfx_create_neighbor_cells, hfx_distribution, &
-      hfx_general_type, hfx_init_container, hfx_libheric_basis_type, hfx_libheric_cell_type, &
+      hfx_general_type, hfx_init_container, hfx_libheric_basis_type, &
       hfx_libheric_create_basis_types, hfx_libheric_free_basis_types, &
-      hfx_libheric_sorted_cells_from_hfx_cells, &
       hfx_load_balance_type, hfx_memory_type, hfx_p_kind, hfx_pgf_list, hfx_potential_type, &
       hfx_reset_memory_usage_counter, hfx_screen_coeff_type, hfx_screening_type, &
       hfx_task_list_type, hfx_type, log_zero, pair_list_type, pair_set_list_type
@@ -3066,8 +3065,6 @@ CONTAINS
          ALLOCATABLE, DIMENSION(:, :)                    :: atom_pairs
       TYPE(hfx_libheric_basis_type), DIMENSION(:, :), &
          ALLOCATABLE                                     :: basis_parameter_l
-      TYPE(hfx_libheric_cell_type), DIMENSION(:), &
-         ALLOCATABLE                                     :: sorted_cells
       TYPE(mp_win_type)                                  :: next_quartet_idx_win
       TYPE(particle_type), DIMENSION(:), POINTER         :: particle_set
 
@@ -3118,7 +3115,6 @@ CONTAINS
          CALL hfx_create_neighbor_cells(x_data, x_data%periodic_parameter%number_of_shells_from_input, &
                                         cell, i_thread=1)
       END IF
-      CALL hfx_libheric_sorted_cells_from_hfx_cells(sorted_cells, x_data%neighbor_cells, cell)
 
       CALL hfx_libheric_create_basis_types(basis_parameter, basis_parameter_l, l_max, &
                                            dft_control%qs_control%eps_pgf_orb)
@@ -3353,7 +3349,7 @@ CONTAINS
       ALLOCATE (timings(n_quartet_classes), source=0.0_dp)
 
       !$OMP PARALLEL DEFAULT(NONE) &
-      !$OMP SHARED(atom_ij_idx, atom_pairs, sorted_cells, cell, basis_parameter, basis_parameter_l, fac, &
+      !$OMP SHARED(atom_ij_idx, atom_pairs, cell, basis_parameter, basis_parameter_l, fac, &
       !$OMP        full_density_alpha, full_density_beta, is_anti_symmetric, kind_of, my_nspins, &
       !$OMP        n_quartet_classes, l_max, nso, &
       !$OMP        log10_eps_schwarz, max_npgf, nkind, para_env, ctx_handles, x_data, t_start, t_stop, timings, &
@@ -3522,7 +3518,7 @@ CONTAINS
                                                                    atom_pair_ij, atom_pair_kl, bas_lai, bas_lbj, bas_lck, &
                                                                    bas_ldl, ptr_p_1, ptr_p_2, ptr_p_3, ptr_p_4, swap_id, &
                                                                    screen_kind_kl, pmax_atom, log10_eps_schwarz, &
-                                                                   do_p_screening, sorted_cells, cell, P_list, Q_list, &
+                                                                   do_p_screening, cell, P_list, Q_list, &
                                                                    n_quartets_local)
                      END IF
                   END ASSOCIATE
@@ -3754,7 +3750,6 @@ CONTAINS
 !> \param pmax_atom - log10 bound of largest pmax_atom value for atom pairs ac/ad/bc/bd
 !> \param log10_eps_schwarz - screening threshold
 !> \param do_p_screening - ...
-!> \param sorted_cells - hfx_libheric_cells sorted by distance to origin
 !> \param cell - needed for pbc calculation
 !> \param P/Q_list - pgf_pair_lists, have to be allocated beforehand
 !> \param n_quartets - submitted primitive quartet counter
@@ -3766,7 +3761,7 @@ CONTAINS
                                                     bas_lai, bas_lbj, bas_lck, bas_ldl, &
                                                     ptr_p_1, ptr_p_2, ptr_p_3, ptr_p_4, swap_id, &
                                                     screen_kind_kl, pmax_atom, log10_eps_schwarz, do_p_screening, &
-                                                    sorted_cells, cell, P_list, Q_list, n_quartets)
+                                                    cell, P_list, Q_list, n_quartets)
       TYPE(hfx_libheric_accelerator_context)               :: ctx
       TYPE(hfx_type), POINTER, INTENT(IN)                  :: x_data
       TYPE(hfx_libheric_atom_pair_list_type), INTENT(IN)   :: atom_pairs_bra, atom_pairs_ket
@@ -3776,8 +3771,6 @@ CONTAINS
       REAL(dp), INTENT(IN)                                 :: screen_kind_kl, pmax_atom, log10_eps_schwarz
       INTEGER, INTENT(IN)                                  :: swap_id
       LOGICAL, INTENT(IN)                                  :: do_p_screening
-      TYPE(hfx_libheric_cell_type), &
-         DIMENSION(:), INTENT(IN)                          :: sorted_cells
       TYPE(cell_type), POINTER, INTENT(IN)                 :: cell
       TYPE(hfx_libheric_pgf_pair_list_type), INTENT(INOUT) :: P_list, Q_list
       INTEGER(int_8), INTENT(INOUT)                        :: n_quartets
@@ -3796,7 +3789,6 @@ CONTAINS
       LOGICAL                                              :: has_cutoff
       REAL(dp)                                             :: outer_set_ij_bound, outer_set_kl_bound, &
                                                               set_ij_bound, set_kl_bound, &
-                                                              max_ij_bound, max_kl_bound, &
                                                               pgf_ij_bound, pgf_kl_bound, &
                                                               log10_pmax_entry, pmax_entry
       TYPE(hfx_libheric_pgf_pair_type)                     :: P_elem, Q_elem
@@ -3869,25 +3861,19 @@ CONTAINS
                         DO kshl = 1, bas_lck%nshell(kset)
                         DO lshl = 1, bas_ldl%nshell(lset)
                            CALL hfx_libheric_set_shell_ids(ctx, ishl - 1, jshl - 1, kshl - 1, lshl - 1)
-                           DO B_off_idx = 1, SIZE(sorted_cells)
-                              max_ij_bound = coeffs_set_ij(jsetg, isetg)%x(1)*sorted_cells(B_off_idx)%dist2 + &
-                                             coeffs_set_ij(jsetg, isetg)%x(2)
-                              IF (max_ij_bound + outer_set_kl_bound + log10_pmax_entry < log10_eps_schwarz) EXIT
-                              rbb = rb + sorted_cells(B_off_idx)%cell_r
+                           DO B_off_idx = 1, SIZE(x_data%neighbor_cells)
+                              rbb = rb + x_data%neighbor_cells(B_off_idx)%cell_r
                               rabb2 = (ra(1) - rbb(1))**2 + (ra(2) - rbb(2))**2 + (ra(3) - rbb(3))**2
                               set_ij_bound = coeffs_set_ij(jsetg, isetg)%x(1)*rabb2 + coeffs_set_ij(jsetg, isetg)%x(2)
                               IF (set_ij_bound + outer_set_kl_bound + log10_pmax_entry < log10_eps_schwarz) CYCLE
-                              B_off = B_base_off + sorted_cells(B_off_idx)%cell
+                              B_off = B_base_off + x_data%neighbor_cells(B_off_idx)%cell_i
                               CALL hfx_libheric_set_B_offset(ctx, B_off(1), B_off(2), B_off(3))
-                              DO D_off_idx = 1, SIZE(sorted_cells)
-                                 max_kl_bound = coeffs_set_kl(lsetg, ksetg)%x(1)*sorted_cells(D_off_idx)%dist2 + &
-                                                coeffs_set_kl(lsetg, ksetg)%x(2)
-                                 IF (set_ij_bound + max_kl_bound + log10_pmax_entry < log10_eps_schwarz) EXIT
-                                 rdd = rd + sorted_cells(D_off_idx)%cell_r
+                              DO D_off_idx = 1, SIZE(x_data%neighbor_cells)
+                                 rdd = rd + x_data%neighbor_cells(D_off_idx)%cell_r
                                  rcdd2 = (rc(1) - rdd(1))**2 + (rc(2) - rdd(2))**2 + (rc(3) - rdd(3))**2
                                  set_kl_bound = coeffs_set_kl(lsetg, ksetg)%x(1)*rcdd2 + coeffs_set_kl(lsetg, ksetg)%x(2)
                                  IF (set_ij_bound + set_kl_bound + log10_pmax_entry < log10_eps_schwarz) CYCLE
-                                 D_off = D_base_off + sorted_cells(D_off_idx)%cell
+                                 D_off = D_base_off + x_data%neighbor_cells(D_off_idx)%cell_i
                                  CALL hfx_libheric_set_D_offset(ctx, D_off(1), D_off(2), D_off(3))
                                  DO P_idx = 1, P_list%size
                                     P_elem = P_list%pair_list(P_idx)
@@ -3918,13 +3904,12 @@ CONTAINS
                                        IF (rpq2 > PQ_R_c_dist2) CYCLE
                                        CALL hfx_libheric_set_exponent_ids(ctx, P_elem%pgf1 - 1, P_elem%pgf2 - 1, &
                                                                           Q_elem%pgf1 - 1, Q_elem%pgf2 - 1)
-                                       DO Q_off_idx = 1, SIZE(sorted_cells)
-                                          IF (sorted_cells(Q_off_idx)%dist2 > PQ_R_c_dist2) EXIT
-                                          QQQ = QQ + sorted_cells(Q_off_idx)%cell_r!x_data%neighbor_cells(Q_off_idx)%cell_r
+                                       DO Q_off_idx = 1, SIZE(x_data%neighbor_cells)
+                                          QQQ = QQ + x_data%neighbor_cells(Q_off_idx)%cell_r
                                           PQ = P - QQQ
                                           rpq2 = PQ(1)**2 + PQ(2)**2 + PQ(3)**2
                                           IF (rpq2 > PQ_R_c_dist2) CYCLE
-                                          Q_off = Q_base_off + sorted_cells(Q_off_idx)%cell
+                                          Q_off = Q_base_off + x_data%neighbor_cells(Q_off_idx)%cell_i
                                           CALL hfx_libheric_set_Q_offset(ctx, Q_off(1), Q_off(2), Q_off(3))
                                           CALL hfx_libheric_submit_peri(ctx)
                                           n_quartets = n_quartets + 1
